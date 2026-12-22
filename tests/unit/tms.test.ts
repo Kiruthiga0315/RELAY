@@ -25,7 +25,7 @@ function fixture(fetcher: typeof fetch = async () => response(pin), origin = tms
   })
   const reserve = vi.fn(() => {
     events.push('reserve')
-    return cooldown > time ? { allowed: false as const, retryAt: cooldown } : { allowed: true as const }
+    return cooldown > time ? { allowed: false as const, retryAt: cooldown } : { allowed: true as const, consume: () => true }
   })
   const client = createTmsClient({
     credential, origin, fetch, rate: { reserve, deferUntil: (until) => { cooldown = Math.max(cooldown, until) } },
@@ -200,7 +200,7 @@ describe('bounded retries', () => {
   it('retains an attempted upstream failure when a later reservation is deferred', async () => {
     const { client, fetch, now, reserve } = fixture(async () => new Response(null, { status: 503 }))
     const retryAt = now() + 60_000
-    reserve.mockReturnValueOnce({ allowed: true }).mockReturnValueOnce({ allowed: false, retryAt })
+    reserve.mockReturnValueOnce({ allowed: true, consume: () => true }).mockReturnValueOnce({ allowed: false, retryAt })
     expect(await client.getShipment('AWB')).toMatchObject({
       code: 'TRANSIENT_NETWORK_FAILURE', dispatch: 'response_received', status: 503, retryAt,
     })

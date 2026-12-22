@@ -42,3 +42,14 @@ The controlled sandbox run verified a dedicated authenticated read, a persisted 
 ## Day 01 freeze status
 
 The foundation supports M2 and the initial controlled M4 reattempt with independently observed intended state. General live write-back, evaluator routes, multilingual orchestration, operations workflows and broader safety integration remain Day 02 or later dependencies. The audit distinguishes the historical real sandbox gate from current synthetic verification. [Day 01 acceptance](phase-01g-review.md#day-01-acceptance-matrix)
+
+## Phase 02A integration evidence
+
+| Requirement | Source | Implementation and evidence | Status |
+| --- | --- | --- | --- |
+| M2 | Official TMS PDF, Day 02 handoff | Fixed HTTPS native path, read contract, bounded retries, one-use rolling quota, independent GET, synthetic transport and Wrangler tests | Implemented for synthetic verification. Actual native sandbox and deployment NOT EVALUATED. |
+| M4 | Official write-back requirements and owner-approved disposition | Durable OBSERVED vs VERIFIED, tenant-scoped operator grant and latest trusted evidence reference, atomic retained/released lock audit, fresh proposal and confirmation | Internal mechanism verified with synthetic evidence. Public ops workflow stays planned. |
+| M6 | Client brief and dashboard STOP safety | Shipment suppression, proposal invalidation, ordinary preflight and dispatch fences, human takeover, read-only reconciliation | Foundation verified synthetically; future messaging behavior remains planned. |
+| Phase 02A A5/A6 | Day 02 handoff, explicit owner phase mandate | First admission 420,000 ms cutoff, persistent migration, reservation/cooldown checks at actual egress and bounded reconciliation | See acceptance evidence in [Phase 02A review](phase-02a-review.md). |
+
+The owner approved ACKNOWLEDGE_AND_RETAIN_LOCK as the conservative disposition and AUTHORIZE_LOCK_RELEASE only with exact operator authority, reliable shipment-specific trusted evidence and atomic audit. This does not promote OBSERVED or authorize a mutation. See [command lifecycle](command-lifecycle.md#phase-02a-native-readiness-and-operator-resolution). M1, M3, evaluator endpoints, full ops, messaging, model integration and voice remain later work.

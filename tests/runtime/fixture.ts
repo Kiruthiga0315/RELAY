@@ -4,12 +4,16 @@ import healthApp from '../../worker/app'
 import { TenantCoordinator as Coordinator } from '../../worker/tenant/coordinator'
 import { decryptCredential, encryptCredential, tenantIdentity, type CredentialEnvelope } from '../../worker/tenant/credentials'
 import { resolveTenant, type TenantEnv } from '../../worker/tenant/identity'
+import { operatorGrantMessage, type OperatorGrant } from '../../worker/commands/operator'
 import { initializeSchema, schemaVersion } from '../../worker/tenant/schema'
 import { sqliteRateBudget, rateLimit } from '../../worker/tms/rate-limit'
 import { tmsOrigin } from '../../worker/tms/contracts'
 
 interface TestEnv extends Omit<TenantEnv, 'TENANTS'> {
   TENANTS: DurableObjectNamespace<TenantCoordinator>
+  RELAY_RUNTIME_NATIVE?: string
+  TMS_MUTATIONS_ENABLED?: string
+  OPS_RESOLUTION_KEY?: string
   RELAY_RUNTIME_TESTS?: string
   RELAY_RUNTIME_TOKEN?: string
 }
@@ -42,7 +46,78 @@ export class TenantCoordinator extends Coordinator {
 
   constructor(ctx: DurableObjectState, env: TestEnv) {
     super(ctx, env, async (input, init) => this.fakeUpstream(input, init),
-      async (input, init) => syntheticCommands(this.ctx.storage, new Request(input, init)))
+      env.RELAY_RUNTIME_NATIVE === '1' ? undefined : async (input, init) => syntheticCommands(this.ctx.storage, new Request(input, init)))
+  }
+
+  recoveryWindow(awb: string) {
+    return this.sql.exec<{ admitted_at: number; deadline: number }>('SELECT admitted_at,deadline FROM recovery_windows WHERE awb=?', awb).one()
+  }
+
+  verifyExactCaseCutoff() {
+    for (const [label, offset] of [['before', 1], ['exact', 0], ['after', -1]] as const) {
+      const awb = `cmd-cutoff-${label}`
+      this.createCase(`cutoff-${label}`, awb)
+      this.setRecoveryDeadline(awb, Date.now() + offset)
+      check(this.updateWorkflow(`cutoff-${label}`, 0, 'COLLECTING').applied === (offset > 0), `case cutoff ${label}`)
+    }
+  }
+
+  setRecoveryDeadline(awb: string, deadline: number) {
+    this.sql.exec('UPDATE recovery_windows SET admitted_at=?,deadline=? WHERE awb=?', deadline - 420_000, deadline, awb)
+  }
+
+  observedAudit(awb: string, commandId?: string) {
+    const command = this.sql.exec<{ id: string; status: string; evidence: string; lock_released: number; authorized_version: number; workflow_version: number; attempts: number; fence: number }>(
+      "SELECT id,status,evidence,lock_released,authorized_version,workflow_version,attempts,fence FROM mutation_commands WHERE awb=? AND status='OBSERVED' AND (? IS NULL OR id=?)", awb, commandId ?? null, commandId ?? null,
+    ).one()
+    const resolutions = this.sql.exec<{ disposition: string; actor: string; evidence_ref: string }>('SELECT disposition,actor,evidence_ref FROM observed_resolutions WHERE command_id=? ORDER BY rowid', command.id).toArray()
+    return { command, resolutions }
+  }
+
+  changeReviewEvidence(awb: string, conflict: boolean) {
+    const state = this.ctx.storage.kv.get<Record<string, unknown>>(`provider:${awb}`)
+    check(state, 'synthetic shipment exists')
+    const key = `review-original:${awb}`
+    if (conflict) {
+      this.ctx.storage.kv.put(key, state)
+      this.ctx.storage.kv.put(`provider:${awb}`, { ...state, address: { line1: 'Changed synthetic address' } })
+    } else {
+      this.ctx.storage.kv.put(`provider:${awb}`, this.ctx.storage.kv.get(key)!)
+      this.ctx.storage.kv.delete(key)
+    }
+  }
+
+  clearCooldown() { this.sql.exec('DELETE FROM tms_cooldown') }
+
+  verifyReservationConsumption() {
+    let time = Date.now() + 120_000
+    const rate = sqliteRateBudget(this.ctx.storage, 30, () => time)
+    const stale = rate.reserve()
+    check(stale.allowed, 'stale reservation admitted')
+    time += 251
+    check(!stale.consume(), 'stale reservation denied at egress')
+    const fresh = rate.reserve()
+    check(fresh.allowed && fresh.consume() && !fresh.consume(), 'one-use fresh reservation')
+    const held = rate.reserve()
+    check(held.allowed, 'reservation before cooldown')
+    rate.deferUntil(time + 500)
+    check(!held.consume(), 'cooldown revoked unused reservation')
+  }
+
+  verifyV5Rollback() {
+    const before = this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('DROP TABLE recovery_windows')
+        this.sql.exec('UPDATE schema_version SET version=4 WHERE id=1')
+        initializeSchema(this.ctx.storage)
+      })
+      throw new Error('Negative control unexpectedly succeeded')
+    } catch (error) {
+      check(error instanceof Error && /duplicate column|already exists/i.test(error.message), 'v5 migration rollback')
+    }
+    check(this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version === before, 'v5 version restored')
+    this.sql.exec('SELECT awb FROM recovery_windows')
   }
 
   private get sql() {
@@ -166,7 +241,8 @@ export class TenantCoordinator extends Coordinator {
     this.sql.exec('UPDATE tms_cooldown SET until_ms=0 WHERE id=1')
     this.delayOutbound(20_000)
     this.sql.exec(`UPDATE mutation_commands SET status='WRITE_UNCERTAIN',checks=0,next_at=?,
-      created_at=CASE WHEN ? THEN 0 ELSE created_at END WHERE id=?`, Date.now(), Number(expired), id)
+      created_at=CASE WHEN ? THEN 0 ELSE created_at END,
+      reconcile_until=CASE WHEN ? THEN 0 ELSE reconcile_until END WHERE id=?`, Date.now(), Number(expired), Number(expired), id)
     await this.alarm()
     const readBack = () => this.sql.exec<{ checks: number; status: string; next_at: number | null }>(
       'SELECT checks,status,next_at FROM mutation_commands WHERE id=?', id,
@@ -590,7 +666,7 @@ async function verifyAdditionalPolicy(env: TestEnv) {
   check(!(await stub.proposeAction('address-case', 1, { ...action, body: { ...address, pincode: '000000' } })).ok,
     'negative PIN serviceability')
   const stale = await stub.proposeAction('address-case', 1, action)
-  check(stale.ok, 'address proposal with positive serviceability')
+  check(stale.ok, 'address proposal with positive serviceability' + (stale.ok ? '' : ` (${stale.code})`))
   await stub.editEncryptedProposal(stale.binding.proposalId, env.TENANT_ENCRYPTION_KEY, name, 'stale-pin')
   check(!(await stub.confirmAction(stale.binding)).ok, 'stale PIN rejected')
   const mismatched = await stub.proposeAction('address-case', stale.binding.revision, action)
@@ -719,6 +795,122 @@ async function verifyAdditionalPolicy(env: TestEnv) {
   return { ok: true }
 }
 
+async function operatorGrant(env: TestEnv, tenant: string): Promise<OperatorGrant> {
+  check(env.OPS_RESOLUTION_KEY, 'synthetic operator key configured')
+  const raw = Uint8Array.from(env.OPS_RESOLUTION_KEY.match(/../g)!, (part) => Number.parseInt(part, 16))
+  const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const grant = { tenant, actor: 'synthetic-operator', expiresAt: Date.now() + 120_000 }
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(operatorGrantMessage(grant)))
+  return { ...grant, signature: Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, '0')).join('') }
+}
+
+async function verifyNativeReadiness(env: TestEnv) {
+  const { stub, name } = await rateTenant(env, commandKey)
+  const { stub: other, name: otherName } = await rateTenant(env, policyKey)
+  const awb = 'cmd-observed-native'
+  const action: MutationInput = { kind: 'address', awb, body: { line1: 'Synthetic street', landmark: 'Gate', city: 'Example', pincode: '123456' } }
+  const first = await stub.confirmAction(await caseProposal(stub, 'native-first', action))
+  check(first.ok, 'native first admission')
+  await waitFor(stub, first.commandId, ['VERIFIED'])
+  const secondBinding = await caseProposal(stub, 'native-second', action)
+  const staleCompetitor = await caseProposal(stub, 'native-stale-competitor', action)
+  const second = await stub.confirmAction(secondBinding)
+  check(second.ok, 'native second admission')
+  const status = await waitFor(stub, second.commandId, ['OBSERVED'])
+  const beforeDigest = await stub.persistedDigest(second.commandId)
+  const grant = await operatorGrant(env, name)
+  const current = await stub.getCase('native-second')
+  check(current, 'observed case available')
+  const binding = { tenant: name, awb, commandId: second.commandId, fence: status.fence, version: current.version }
+  const reason = 'Reviewed the independent shipment state and command history.'
+  const ack = { ...binding, disposition: 'ACKNOWLEDGE_AND_RETAIN_LOCK' as const, evidenceRef: second.commandId, reason }
+  check(!(await stub.resolveObserved({ ...grant, signature: '0'.repeat(64) }, ack)).ok, 'unauthorized resolution blocked')
+  check(!(await other.resolveObserved(grant, ack)).ok, 'foreign grant blocked')
+  check(!(await stub.resolveObserved(await operatorGrant(env, otherName), ack)).ok, 'foreign tenant signature blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, awb: 'cmd-wrong' })).ok, 'wrong shipment blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, commandId: first.commandId })).ok, 'wrong state blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, fence: binding.fence + 1 })).ok, 'wrong command fence blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, reason: ' ' })).ok, 'missing reason blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, evidenceRef: 'forged' })).ok, 'untrusted acknowledgment reference blocked')
+  const attempts = await Promise.all([stub.resolveObserved(grant, ack), stub.resolveObserved(grant, ack)])
+  check(attempts.filter((result) => result.ok).length === 1, 'one concurrent acknowledgment wins')
+  check(!(await stub.resolveObserved(grant, ack)).ok, 'stale duplicate acknowledgment blocked')
+  await stub.createCase('native-blocked', awb)
+  await stub.updateWorkflow('native-blocked', 0, 'COLLECTING')
+  check(!(await stub.proposeAction('native-blocked', 1, action)).ok, 'acknowledgment retains shipment lock')
+  const afterAck = await stub.getCase('native-second')
+  check(afterAck, 'acknowledged case available')
+  const releaseBinding = { ...binding, version: afterAck.version }
+  const review = await stub.reviewObserved(grant, releaseBinding)
+  check(review.ok && review.releaseEligible, 'trusted fresh read-back for exact observed command')
+  const oldRelease = { ...releaseBinding, disposition: 'AUTHORIZE_LOCK_RELEASE' as const, reason, evidenceRef: review.evidenceId }
+  await stub.changeReviewEvidence(awb, true)
+  const contrary = await stub.reviewObserved(grant, releaseBinding)
+  check(contrary.ok && !contrary.releaseEligible, 'contradictory trusted review is insufficient for release')
+  check(!(await stub.resolveObserved(grant, oldRelease)).ok, 'new contradictory review invalidated prior positive evidence')
+  await stub.changeReviewEvidence(awb, false)
+  const rechecked = await stub.reviewObserved(grant, releaseBinding)
+  check(rechecked.ok && rechecked.releaseEligible, 'fresh positive review after conflict')
+  const release = { ...oldRelease, evidenceRef: rechecked.evidenceId }
+  check(!(await stub.resolveObserved(grant, { ...release, evidenceRef: second.commandId })).ok, 'historical record alone cannot release')
+  const released = await Promise.all([stub.resolveObserved(grant, release), stub.resolveObserved(grant, release)])
+  check(released.filter((result) => result.ok).length === 1, 'one concurrent lock release wins')
+  const audit = await stub.observedAudit(awb)
+  check(audit.command.status === 'OBSERVED' && audit.command.evidence === 'OBSERVED' && audit.command.lock_released === 1 &&
+    audit.resolutions.length === 2 && await stub.persistedDigest(second.commandId) === beforeDigest, 'durable evidence and audit preserved')
+  check((await stub.commandHistory(awb)).length === 2 && !(await stub.authorizeReplay(second.commandId)).ok, 'resolution cannot send or replay')
+  check((await stub.confirmAction(secondBinding)).ok && (await stub.commandHistory(awb)).length === 2, 'old confirmation only identifies original command')
+  check(!(await stub.confirmAction(staleCompetitor)).ok, 'release invalidated preexisting active proposal')
+  const fresh = await caseProposal(stub, 'native-fresh', action)
+  check((await stub.commandHistory(awb)).length === 2, 'fresh proposal has no automatic effect')
+  const later = await stub.confirmAction(fresh)
+  check(later.ok && later.commandId !== second.commandId, 'fresh confirmation required after release')
+  await waitFor(stub, later.commandId, ['OBSERVED'])
+  await stub.verifyV5Rollback()
+
+  await other.verifyExactCaseCutoff()
+  const expiredAwb = 'cmd-deadline'
+  const expiredAction: MutationInput = { kind: 'reattempt', awb: expiredAwb, body: { date: nextDate(), slot: 'morning', note: '' } }
+  const queued = await caseProposal(other, 'deadline', expiredAction)
+  await other.delayOutbound(300)
+  const admitted = await other.confirmAction(queued)
+  check(admitted.ok, 'command queued before cutoff')
+  await other.setRecoveryDeadline(expiredAwb, Date.now())
+  await waitFor(other, admitted.commandId, ['CANCELLED_BEFORE_DISPATCH'])
+  check((await other.commandHistory(expiredAwb)).length === 0, 'queued expired command cannot dispatch')
+  const window = await other.recoveryWindow(expiredAwb)
+  await other.createCase('deadline-reopened', expiredAwb)
+  check((await other.recoveryWindow(expiredAwb)).deadline === window.deadline &&
+    !(await other.updateWorkflow('deadline-reopened', 0, 'COLLECTING')).applied, 'new conversation cannot reset expired admission')
+
+  await other.clearCooldown()
+  const duringAwb = 'cmd-during-native'
+  const during = await other.confirmAction(await caseProposal(other, 'native-during', {
+    kind: 'reattempt', awb: duringAwb, body: { date: nextDate(), slot: 'morning', note: '' },
+  }))
+  check(during.ok, 'before cutoff operation admitted')
+  await waitFor(other, during.commandId, ['DISPATCHING'])
+  await other.setRecoveryDeadline(duringAwb, Date.now())
+  const ended = await waitFor(other, during.commandId, ['VERIFIED'])
+  check(ended.evidence === 'ATTRIBUTED' && (await other.commandHistory(duringAwb)).length === 1, 'in-flight read-back continues after cutoff')
+  const rate = await rateTenant(env, rateClock)
+  await rate.stub.verifyReservationConsumption()
+  return { originalId: second.commandId, digest: beforeDigest, deadline: window.deadline }
+}
+
+async function verifyNativeRestart(env: TestEnv, id: string) {
+  const { stub } = await rateTenant(env, commandKey)
+  const { stub: other } = await rateTenant(env, policyKey)
+  const status = await stub.commandStatus(id)
+  check(status?.status === 'OBSERVED' && status.lockReleased, 'resolution persisted after restart')
+  const audit = await stub.observedAudit('cmd-observed-native', id)
+  check(audit.resolutions.length === 2 && audit.resolutions[0].disposition === 'ACKNOWLEDGE_AND_RETAIN_LOCK' &&
+    audit.resolutions[1].disposition === 'AUTHORIZE_LOCK_RELEASE', 'both audit dispositions persisted after restart')
+  const window = await other.recoveryWindow('cmd-deadline')
+  check(window.deadline <= Date.now(), 'expired admission persisted after restart')
+  return { digest: await stub.persistedDigest(id), deadline: window.deadline }
+}
+
 export default {
   async fetch(request: Request, env: TestEnv) {
     const url = new URL(request.url)
@@ -730,6 +922,18 @@ export default {
     try {
       switch (url.pathname) {
         case '/__runtime/prepare': return Response.json(await prepare(env))
+        case '/__runtime/migration-observed': {
+          const { stub } = await rateTenant(env, fenceKey)
+          const audit = await stub.observedAudit('cmd-new-command')
+          check(audit.command.status === 'OBSERVED' && audit.command.lock_released === 0 && audit.command.evidence === 'OBSERVED' &&
+            audit.command.authorized_version > 0 && audit.command.workflow_version >= audit.command.authorized_version && audit.resolutions.length === 0,
+          'populated v4 observed command and versions preserved')
+          await stub.verifyV5Rollback()
+          await stub.assertEncryptedJournal()
+          return Response.json({ ok: true })
+        }
+        case '/__runtime/native-readiness': return Response.json(await verifyNativeReadiness(env))
+        case '/__runtime/native-restart': return Response.json(await verifyNativeRestart(env, url.searchParams.get('id') ?? ''))
         case '/__runtime/commands-policy': return Response.json(await verifyAdditionalPolicy(env))
         case '/__runtime/commands': return Response.json(await verifyCommands(env))
         case '/__runtime/command-abrupt': {

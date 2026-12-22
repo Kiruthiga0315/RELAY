@@ -43,3 +43,7 @@ Codex inspected the official local contract and used the requested engineering s
 ## Phase 01G foundation audit
 
 Fresh-context Codex reviewers independently inspected source and tests for authorization, recovery, private bridge safety and reproducibility. The review identified P2/P3 risks and no confirmed P0/P1 Day 01 defect. A local synthetic populated-v3 migration and rollback test addressed a missing evidence path. The audit added documentation and the proposed agent policy. The owner authorized the Phase 01F checkpoint; Day 02 implementation remains unstarted. [Findings and skill usage](phase-01g-review.md)
+
+## Phase 02A integration readiness
+
+Codex checked the approved commit and digest, original TMS and client requirements, Day 01 evidence, and installed engineering skills. The owner explicitly approved the two audited OBSERVED dispositions. Codex added focused normalization, deadline and egress regressions; implemented the guarded native path, migration and internal resolution; and exercised synthetic Worker paths. A fresh-context read-only Codex reviewer independently reproduced stale evidence release, concurrent review ordering, stale preflight/PIN egress and a cutoff evaluation-order defect. These were corrected and independently retested. No private data was sent to a hosted model or external reviewer. No live TMS, deployment, paid service, Git commit or push occurred. See [review](phase-02a-review.md) for exact verification and acceptance evidence.

@@ -7,7 +7,7 @@ import { prepareMutation, type MutationInput, type ReadResponses } from '../../w
 const now = Date.parse('2026-12-23T06:00:00Z')
 const awb = 'synthetic-awb'
 const key = '8b3ff16c-739c-4b05-8b9d-815f333adb3f'
-const base = { awb, status: 'NDR', opted_out: false, payment_mode: 'cod', timeline: [] }
+const base = { awb, status: 'NDR', opted_out: false, payment_mode: 'cod' as const, timeline: [] }
 function prepare<T extends MutationInput['kind']>(kind: T, body: Extract<MutationInput, { kind: T }>['body']) {
   const result = prepareMutation({ kind, awb, body } as MutationInput, now)
   if (!result.ok) throw new Error('Invalid test case')
@@ -38,7 +38,7 @@ describe('authorization and evidence predicates', () => {
   it.each([
     [prepare('reattempt', { ...appointment, slot: 'morning', note: '' }), { status: 'REATTEMPT_SCHEDULED', next_attempt: appointment }],
     [prepare('address', address), { address }],
-    [prepare('paymentMode', { mode: 'prepaid' }), { payment_mode: 'prepaid' }],
+    [prepare('paymentMode', { mode: 'prepaid' }), { payment_mode: 'prepaid' as const }],
     [prepare('rto', { reason: 'Explicit synthetic refusal' }), { status: 'RTO_CONFIRMED' }],
     [prepare('optOut', {}), { opted_out: true }],
   ])('distinguishes exact observations from an attributable command receipt', (request, effect) => {
@@ -132,14 +132,14 @@ describe('synthetic one-attempt mutation transport', () => {
     expect(hasFreshReservation(1000, 1251)).toBe(false)
     expect(hasFreshReservation(1000, 999)).toBe(false)
   })
-  const rate = { reserve: () => ({ allowed: true as const }), deferUntil: vi.fn() }
+  const rate = { reserve: () => ({ allowed: true as const, consume: () => true }), deferUntil: vi.fn() }
   it('rejects an arbitrary URL before the dispatch primitive is reached', () => {
     expect(() => mutationUrl({ ...reattempt, path: 'https://example.invalid' })).toThrow('Invalid persisted request')
   })
 
   it.each([200, 302, 400, 429, 500])('does not retry or prematurely verify HTTP %s', async (status) => {
     const fake = vi.fn<typeof fetch>(async () => new Response(null, { status }))
-    const result = await sendMutation(fake, mutationUrl(reattempt), 'synthetic-key', reattempt, key, rate, new AbortController().signal)
+    const result = await sendMutation(fake, mutationUrl(reattempt), 'synthetic-key', reattempt, key, rate, new AbortController().signal, () => true)
     expect(result.kind).toBe(status === 200 ? 'response_unverified' : 'write_uncertain')
     expect(fake).toHaveBeenCalledTimes(1)
     expect(fake.mock.calls[0][1]).toMatchObject({
@@ -149,7 +149,7 @@ describe('synthetic one-attempt mutation transport', () => {
 
   it('does not invoke the provider if cancellation already happened', async () => {
     const fake = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }))
-    const outcome = await sendMutation(fake, mutationUrl(reattempt), 'synthetic-key', reattempt, key, rate, AbortSignal.abort())
+    const outcome = await sendMutation(fake, mutationUrl(reattempt), 'synthetic-key', reattempt, key, rate, AbortSignal.abort(), () => true)
     expect(outcome).toEqual({ kind: 'not_dispatched' })
     expect(fake).not.toHaveBeenCalled()
   })
@@ -158,7 +158,7 @@ describe('synthetic one-attempt mutation transport', () => {
     const slow = vi.fn<typeof fetch>(async () => new Promise(() => {}))
     const failed = vi.fn<typeof fetch>(async () => { throw new Error('Synthetic failure') })
     for (const fake of [slow, failed]) {
-      expect(await sendMutation(fake, mutationUrl(reattempt), 'synthetic-key', reattempt, key, rate, AbortSignal.timeout(10)))
+      expect(await sendMutation(fake, mutationUrl(reattempt), 'synthetic-key', reattempt, key, rate, AbortSignal.timeout(10), () => true))
         .toEqual({ kind: 'write_uncertain' })
       expect(fake).toHaveBeenCalledTimes(1)
     }

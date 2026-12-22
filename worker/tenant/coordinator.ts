@@ -3,12 +3,14 @@ import { canTransition } from '../commands/policy.js'
 import type { MutationInput, ReadResponses } from '../tms/contracts'
 import { DurableObject } from 'cloudflare:workers'
 import { decryptCredential, isCredentialEnvelope, tenantIdentity, type CredentialEnvelope } from './credentials'
-import { initializeSchema, type Workflow } from './schema'
+import { initializeSchema, recoveryWindowMs, type Workflow } from './schema'
 import { createTmsClient } from '../tms/client'
 import { readRequest, scanQuery, type ReadRequest } from '../tms/contracts'
 import { failure, type ReadOperation } from '../tms/errors'
 import type { z } from 'zod'
 import { sqliteRateBudget, rateLimit } from '../tms/rate-limit'
+import { authorizedOperator, type OperatorGrant } from '../commands/operator'
+import { tmsOrigin } from '../tms/contracts'
 import { validTmsCredential } from '../tms/transport'
 
 interface TenantSettings {
@@ -16,6 +18,8 @@ interface TenantSettings {
   TENANT_ENCRYPTION_KEY?: string
   TMS_BASE_URL?: string
   TMS_REQUESTS_PER_MINUTE?: string
+  TMS_MUTATIONS_ENABLED?: string
+  OPS_RESOLUTION_KEY?: string
 }
 
 type Case = {
@@ -44,6 +48,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   #sendTmsRequest: typeof fetch
   #journal: CommandJournal
   #syntheticMutation: boolean
+  #nativeMutation: boolean
   #sandbox?: SandboxMutationScope
 
   constructor(ctx: DurableObjectState, env: TenantSettings, sendTmsRequest: typeof fetch = fetch,
@@ -54,24 +59,27 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
     initializeSchema(ctx.storage)
     this.#syntheticMutation = syntheticMutation !== undefined
     this.#sandbox = sandbox
+    this.#nativeMutation = !sandbox && !syntheticMutation && env.TMS_MUTATIONS_ENABLED === 'true' &&
+      (!env.TMS_BASE_URL || env.TMS_BASE_URL === tmsOrigin || env.TMS_BASE_URL === `${tmsOrigin}/`)
     this.#journal = new CommandJournal({
       storage: ctx.storage, tenant: () => ctx.id.name ??
         this.#sql.exec<{ identity: string }>('SELECT identity FROM tenant WHERE id=1').toArray()[0]?.identity,
       secret: env.TENANT_ENCRYPTION_KEY, syntheticMutation, sandbox,
-      shipment: async (awb) => {
+      nativeMutation: this.#nativeMutation ? sendTmsRequest : undefined,
+      shipment: async (awb, deadline, admit) => {
         const access = await this.#tenantTmsClient('shipment')
-        return access.ok ? access.client.getShipment(awb) : access
+        return access.ok ? access.client.getShipment(awb, { deadline, admit }) : access
       },
-      pincode: async (pin) => {
+      pincode: async (pin, deadline, admit) => {
         const access = await this.#tenantTmsClient('pincode')
-        return access.ok ? access.client.getPincodeServiceability(pin) : access
+        return access.ok ? access.client.getPincodeServiceability(pin, { deadline, admit }) : access
       },
       credential: () => this.#credential(),
       rate: () => sqliteRateBudget(ctx.storage, rateLimit(env.TMS_REQUESTS_PER_MINUTE)),
       schedule: (work) => ctx.blockConcurrencyWhile(async () => {
         const due = Date.now() + batchPauseMs
         const alarm = await ctx.storage.getAlarm()
-        if ((this.#syntheticMutation || this.#sandbox) && (alarm === null || alarm > due)) await ctx.storage.setAlarm(due)
+        if ((this.#syntheticMutation || this.#sandbox || this.#nativeMutation) && (alarm === null || alarm > due)) await ctx.storage.setAlarm(due)
         return work()
       }),
     })
@@ -190,8 +198,10 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         return existing
       }
       this.#sql.exec('INSERT INTO shipments (awb, appointment) VALUES (?, ?) ON CONFLICT(awb) DO NOTHING', awb, appointment)
+      const now = Date.now()
+      this.#sql.exec('INSERT INTO recovery_windows VALUES (?,?,?) ON CONFLICT(awb) DO NOTHING', awb, now, now + recoveryWindowMs)
       this.#sql.exec('INSERT INTO conversations (id, awb) VALUES (?, ?)', id, awb)
-      this.#sql.exec("INSERT INTO events (kind, conversation_id, version, created_at) VALUES ('case_created', ?, 0, ?)", id, Date.now())
+      this.#sql.exec("INSERT INTO events (kind, conversation_id, version, created_at) VALUES ('case_created', ?, 0, ?)", id, now)
       return this.getCase(id)
     })
   }
@@ -201,6 +211,11 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
     return this.ctx.storage.transactionSync(() => {
       const current = this.getCase(id)
       if (!current || !canTransition(current.workflow, workflow)) return { applied: false as const }
+      const owned = this.#sql.exec("SELECT 1 FROM conversations WHERE awb=? AND workflow='HUMAN_OWNED' LIMIT 1", current.awb).toArray().length
+      const deadline = this.#sql.exec<{ deadline: number }>('SELECT deadline FROM recovery_windows WHERE awb=?', current.awb).toArray()[0]?.deadline ?? 0
+      if (owned || (['CONTACTED', 'COLLECTING'].includes(workflow) && (current.contact !== 'ALLOWED' || Date.now() >= deadline))) {
+        return { applied: false as const }
+      }
       const updated = this.#sql.exec<{ version: number }>(`
         UPDATE conversations SET workflow = ?, version = version + 1
         WHERE id = ? AND version = ? RETURNING version
@@ -227,6 +242,23 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   }
 
   takeOver(id: string, version: number) { return this.#journal.takeover(id, version) }
+  async reviewObserved(grant: OperatorGrant, binding: Parameters<CommandJournal['reviewObserved']>[1]) {
+    if (!await this.#authorizeOperator(grant)) return { ok: false as const, code: 'OPERATOR_UNAUTHORIZED' }
+    return this.#journal.reviewObserved(grant, binding)
+  }
+
+  async resolveObserved(grant: OperatorGrant, input: Parameters<CommandJournal['resolveObserved']>[1]) {
+    if (!await this.#authorizeOperator(grant)) return { ok: false as const, code: 'OPERATOR_UNAUTHORIZED' }
+    return this.#journal.resolveObserved(grant, input)
+  }
+
+  async #authorizeOperator(grant: OperatorGrant) {
+    const identity = this.#sql.exec<{ identity: string }>('SELECT identity FROM tenant WHERE id=1').toArray()[0]?.identity
+    const secret = this.env.OPS_RESOLUTION_KEY
+    if (!secret || [this.env.TENANT_IDENTITY_KEY, this.env.TENANT_ENCRYPTION_KEY].some((key) => key?.toLowerCase() === secret.toLowerCase())) return false
+    return authorizedOperator(secret, identity, grant)
+  }
+
   commandStatus(id: string) { return this.#journal.status(id) }
   authorizeReplay(id: string) { return this.#journal.replay(id) }
   replayApprovedSandboxCommand(id: string) { return this.#journal.sandboxReplay(id) }
@@ -276,12 +308,12 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         UNION ALL SELECT MIN(lease_until) FROM jobs WHERE status = 'running'
       )
     `).one()
-    const command = this.#syntheticMutation || this.#sandbox ? this.#sql.exec<{ due: number | null }>(`
+    const command = this.#syntheticMutation || this.#sandbox || this.#nativeMutation ? this.#sql.exec<{ due: number | null }>(`
       SELECT MIN(due) AS due FROM (
         SELECT MIN(next_at) AS due FROM mutation_commands WHERE (? IS NULL OR (awb=? AND kind='reattempt'))
         UNION ALL SELECT MIN(next_at) FROM optout_intents WHERE ?
       )
-    `, this.#sandbox?.request.awb ?? null, this.#sandbox?.request.awb ?? null, Number(this.#syntheticMutation)).one().due : null
+    `, this.#sandbox?.request.awb ?? null, this.#sandbox?.request.awb ?? null, Number(this.#syntheticMutation || this.#nativeMutation)).one().due : null
     const next = wake_at === null ? command : command === null ? wake_at : Math.min(wake_at, command)
     if (next === null) await this.ctx.storage.deleteAlarm()
     else await this.ctx.storage.setAlarm(Math.max(next, Date.now() + batchPauseMs))

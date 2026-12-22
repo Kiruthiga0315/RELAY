@@ -7,13 +7,15 @@ const requestTimeoutMs = 2_000
 const operationTimeoutMs = 6_000
 const maxAttempts = 3
 
-export type Reservation = { allowed: true } | { allowed: false; retryAt: number }
+export const reservationValidityMs = 250
+export type GrantedReservation = { allowed: true; consume: () => boolean }
+export type Reservation = GrantedReservation | { allowed: false; retryAt: number }
 export interface RateBudget {
   reserve(): Reservation
   deferUntil(retryAt: number): void
 }
 
-export type ReadOptions = { signal?: AbortSignal; deadline?: number }
+export type ReadOptions = { signal?: AbortSignal; deadline?: number; admit?: () => boolean }
 export type TransportDependencies = {
   rate: RateBudget
   credential: string
@@ -103,16 +105,34 @@ export function createReadTransport(dependencies: TransportDependencies) {
     return Math.min(options.deadline ?? Number.MAX_SAFE_INTEGER, now() + operationTimeoutMs)
   }
 
-  async function attempt(operation: ReadOperation, url: URL, until: number, signal?: AbortSignal): Promise<TmsResult<unknown>> {
+  async function attempt(operation: ReadOperation, url: URL, until: number, reservation: GrantedReservation, options: ReadOptions): Promise<TmsResult<unknown>> {
+    const { signal, admit } = options
     const timeout = new AbortController()
     const active = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
     const timer = setTimeout(() => timeout.abort(), Math.min(requestTimeoutMs, until - now()))
     let response: Response
+    let dispatched = false
+    let authorizationRevoked = false
     try {
-      response = await abortable(active, () => request(url, {
-        method: 'GET', headers: { Authorization: `Bearer ${credential}`, Accept: 'application/json' },
-        redirect: 'manual', signal: active,
-      }))
+      response = await abortable(active, () => {
+        if (admit && !admit()) {
+          authorizationRevoked = true
+          throw new Error('Egress authorization revoked')
+        }
+        if (now() >= until || !reservation.consume() || now() >= until || active.aborted) {
+          throw new Error('Egress admission expired')
+        }
+        if (admit && !admit()) {
+          authorizationRevoked = true
+          throw new Error('Egress authorization revoked')
+        }
+        if (now() >= until || active.aborted) throw new Error('Egress admission expired')
+        dispatched = true
+        return request(url, {
+          method: 'GET', headers: { Authorization: `Bearer ${credential}`, Accept: 'application/json' },
+          redirect: 'manual', signal: active,
+        })
+      })
       if (!response.ok) {
         cancelBody(response)
         const status = response.status
@@ -143,8 +163,8 @@ export function createReadTransport(dependencies: TransportDependencies) {
         return failure(operation, 'INVALID_RESPONSE', { status: response.status, dispatch: 'response_received' })
       }
     } catch {
-      const code = signal?.aborted ? 'ABORTED' : timeout.signal.aborted ? 'TIMEOUT' : 'TRANSIENT_NETWORK_FAILURE'
-      return failure(operation, code, { dispatch: 'attempted', retryable: code !== 'ABORTED' })
+      const code = signal?.aborted || authorizationRevoked ? 'ABORTED' : timeout.signal.aborted || !dispatched ? 'TIMEOUT' : 'TRANSIENT_NETWORK_FAILURE'
+      return failure(operation, code, { dispatch: dispatched ? 'attempted' : 'not_dispatched', retryable: dispatched && code !== 'ABORTED' })
     } finally {
       clearTimeout(timer)
     }
@@ -162,7 +182,7 @@ export function createReadTransport(dependencies: TransportDependencies) {
     // A subsequent cooldown can postpone another retry but cannot erase an attempted failure.
     let attemptedFailure: TmsFailure | undefined
     for (let index = 0; index < maxAttempts; index++) {
-      if (options.signal?.aborted) return failure(operation, 'ABORTED')
+      if (options.signal?.aborted || (options.admit && !options.admit())) return failure(operation, 'ABORTED')
       if (now() >= until) return failure(operation, 'TIMEOUT')
       let reservation
       try {
@@ -170,13 +190,13 @@ export function createReadTransport(dependencies: TransportDependencies) {
       } catch {
         return failure(operation, 'CONFIGURATION_ERROR')
       }
-      if (options.signal?.aborted) return failure(operation, 'ABORTED')
+      if (options.signal?.aborted || (options.admit && !options.admit())) return failure(operation, 'ABORTED')
       if (now() >= until) return failure(operation, 'TIMEOUT')
       if (!reservation.allowed) {
         if (attemptedFailure) return { ...attemptedFailure, retryAt: reservation.retryAt }
         return failure(operation, 'DEFERRED', { retryAt: reservation.retryAt, retryable: true })
       }
-      const result = await attempt(operation, url, until, options.signal)
+      const result = await attempt(operation, url, until, reservation, options)
       if (result.ok || !result.retryable) return result
       if (result.code !== 'RATE_LIMITED') attemptedFailure = result
       const backoff = 100 * 2 ** index + Math.floor(100 * Math.max(0, Math.min(1, random())))

@@ -1,7 +1,8 @@
 import { workflows } from '../commands/policy'
 export type { Workflow } from '../commands/policy'
 
-export const schemaVersion = 4
+export const schemaVersion = 5
+export const recoveryWindowMs = 7 * 60_000
 
 export function initializeSchema(storage: DurableObjectStorage) {
   storage.transactionSync(() => {
@@ -9,7 +10,7 @@ export function initializeSchema(storage: DurableObjectStorage) {
     sql.exec('CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)')
     const current = sql.exec<{ version: number }>('SELECT version FROM schema_version WHERE id = 1').toArray()[0]
     if (current?.version === schemaVersion) return
-    if (current && current.version !== 1 && current.version !== 2 && current.version !== 3) {
+    if (current && current.version !== 1 && current.version !== 2 && current.version !== 3 && current.version !== 4) {
       throw new Error('Unsupported tenant schema version')
     }
 
@@ -116,13 +117,45 @@ export function initializeSchema(storage: DurableObjectStorage) {
         WHERE kind <> 'optOut' AND status NOT IN ('VERIFIED','CANCELLED_BEFORE_DISPATCH');
       CREATE INDEX due_mutation_command ON mutation_commands(next_at) WHERE next_at IS NOT NULL;
     `)
-    sql.exec(`
+    if (!current || current.version < 4) sql.exec(`
       ALTER TABLE mutation_commands ADD COLUMN workflow_version INTEGER;
       UPDATE mutation_commands SET workflow_version=(
         SELECT CASE WHEN s.contact='SUPPRESSED' AND c.version=mutation_commands.authorized_version+1 THEN c.version
                     ELSE mutation_commands.authorized_version END
         FROM conversations c JOIN shipments s ON s.awb=c.awb WHERE c.id=mutation_commands.conversation_id
       );
+    `)
+    sql.exec(`
+      CREATE TABLE recovery_windows (
+        awb TEXT PRIMARY KEY REFERENCES shipments(awb),
+        admitted_at INTEGER NOT NULL,
+        deadline INTEGER NOT NULL CHECK(deadline=admitted_at+${recoveryWindowMs})
+      );
+      INSERT INTO recovery_windows (awb,admitted_at,deadline)
+      SELECT s.awb, COALESCE(MIN(e.created_at),0), COALESCE(MIN(e.created_at),0)+${recoveryWindowMs}
+      FROM shipments s LEFT JOIN conversations c ON c.awb=s.awb
+      LEFT JOIN events e ON e.conversation_id=c.id AND e.kind='case_created' GROUP BY s.awb;
+      ALTER TABLE mutation_commands ADD COLUMN reconcile_until INTEGER;
+      UPDATE mutation_commands SET reconcile_until=created_at+${recoveryWindowMs} WHERE attempts>0;
+      ALTER TABLE mutation_commands ADD COLUMN lock_released INTEGER NOT NULL DEFAULT 0 CHECK(lock_released IN (0,1));
+      DROP INDEX ordinary_shipment_command;
+      CREATE UNIQUE INDEX ordinary_shipment_command ON mutation_commands(awb)
+        WHERE kind <> 'optOut' AND status NOT IN ('VERIFIED','CANCELLED_BEFORE_DISPATCH') AND lock_released=0;
+      CREATE TABLE observed_reviews (
+        id TEXT PRIMARY KEY, command_id TEXT NOT NULL REFERENCES mutation_commands(id),
+        actor TEXT NOT NULL, case_version INTEGER NOT NULL, command_fence INTEGER NOT NULL,
+        created_at INTEGER NOT NULL, evidence TEXT NOT NULL, envelope TEXT NOT NULL
+      );
+      CREATE TABLE observed_resolutions (
+        id TEXT PRIMARY KEY, command_id TEXT NOT NULL REFERENCES mutation_commands(id),
+        actor TEXT NOT NULL, case_version INTEGER NOT NULL, command_fence INTEGER NOT NULL,
+        created_at INTEGER NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN ('ACKNOWLEDGE_AND_RETAIN_LOCK','AUTHORIZE_LOCK_RELEASE')),
+        evidence_ref TEXT NOT NULL, reason_envelope TEXT NOT NULL, UNIQUE(command_id, disposition)
+      );
+      CREATE TRIGGER observed_lock_release_guard BEFORE UPDATE OF lock_released ON mutation_commands
+        WHEN NEW.lock_released=1 AND (OLD.lock_released=1 OR NEW.status<>'OBSERVED' OR NOT EXISTS (
+          SELECT 1 FROM observed_resolutions WHERE command_id=NEW.id AND disposition='AUTHORIZE_LOCK_RELEASE'))
+        BEGIN SELECT RAISE(ABORT, 'Observed release requires audit'); END;
     `)
     sql.exec('UPDATE schema_version SET version = ? WHERE id = 1', schemaVersion)
   })

@@ -26,7 +26,8 @@ const rawMarkers = [
 const token = randomBytes(32).toString('hex')
 const identityKey = randomBytes(32).toString('hex')
 const encryptionKey = randomBytes(32).toString('hex')
-const sensitiveValues = [...rawMarkers, token, identityKey, encryptionKey]
+const operatorKey = randomBytes(32).toString('hex')
+const sensitiveValues = [...rawMarkers, token, identityKey, encryptionKey, operatorKey]
 const logs: string[] = []
 
 async function start(directory: string, config: unknown) {
@@ -181,11 +182,12 @@ try {
   const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
   // Materialize the exact previous Worker and test fixture, then open that
   // runtime's state with the current class and unchanged Wrangler migration.
-  async function historicalFixture(label: string, checkpoint: string, tms = false) {
+  async function historicalFixture(label: string, checkpoint: string, tms = false, commands = false) {
     const legacy = join(root, label)
     const files = ['tests/runtime/fixture.ts', 'worker/app.ts', ...['coordinator', 'credentials', 'identity', 'schema']
       .map((name) => `worker/tenant/${name}.ts`)]
     if (tms) files.push(...['client', 'contracts', 'errors', 'rate-limit', 'transport'].map((name) => `worker/tms/${name}.ts`))
+    if (commands) files.push('tests/runtime/commands.ts', ...['journal', 'mutation', 'policy'].map((name) => `worker/commands/${name}.ts`))
     for (const file of files) {
       const output = join(legacy, file)
       await mkdir(dirname(output), { recursive: true })
@@ -268,12 +270,12 @@ try {
     const after = await request<RateEvidence>(rateRestart.url, '/__runtime/rate-restart')
     assert.deepEqual(after, rateBefore)
     const migrated = await request<Snapshot>(rateRestart.url, '/__runtime/snapshot')
-    assert.equal(migrated.inspection.version, 4)
+    assert.equal(migrated.inspection.version, 5)
     assert.deepEqual(migrated.state, before.state)
     assert.deepEqual(migrated.followUp, before.followUp)
     assert.equal(migrated.inspection.jobs.length, 13)
     assert.equal(migrated.inspection.effects, 11)
-    console.log('Populated v2 to v4 migration preserved credentials, rate state, cooldown, suppression, appointment and job effects.')
+    console.log('Populated v2 to v5 migration preserved credentials, rate state, cooldown, suppression, appointment and job effects.')
     assert.deepEqual(await request(rateRestart.url, '/__runtime/commands-policy'), { ok: true })
     console.log('Additional policy checks: PIN freshness and binding, prepaid, STOP before dispatch, cooldown wake, tamper rejection, NDR quarantine and stale completion fencing.')
     command = await request<CommandBefore>(rateRestart.url, '/__runtime/commands')
@@ -315,6 +317,70 @@ try {
     await crashRestart.stop()
   }
 
+  const migrationDirectory = join(root, 'populated-migration')
+  await mkdir(migrationDirectory, { recursive: true })
+  await writeFile(join(migrationDirectory, '.dev.vars'), await readFile(join(fixtureDirectory, '.dev.vars')), { mode: 0o600 })
+  const legacyV3 = await historicalFixture('legacy-v3', '7dcdb349f229275b3f34954becb212fcf80eb4e4', true, true)
+  const legacyV4 = await historicalFixture('legacy-v4', 'a29cb7ac2c6d17dbf4402d6d9c85f3c35d7a982d', true, true)
+  const populatedV3 = await start(migrationDirectory, legacyV3)
+  let migratedCommand: CommandBefore | undefined
+  try {
+    migratedCommand = await request<CommandBefore>(populatedV3.url, '/__runtime/command-abrupt')
+    assert.equal(migratedCommand.history.length, 1)
+  } finally {
+    await populatedV3.stop(migratedCommand !== undefined)
+  }
+  assert.ok(migratedCommand)
+  const migratedV4 = await start(migrationDirectory, legacyV4)
+  try {
+    const restored = await request<{ status: { attempts: number; evidence: string }; digest: string; history: unknown[] }>(
+      migratedV4.url, '/__runtime/command-abrupt-restart?id=' + encodeURIComponent(migratedCommand.id))
+    assert.equal(restored.status.evidence, 'ATTRIBUTED')
+    assert.equal(restored.status.attempts, 1)
+    assert.equal(restored.digest, migratedCommand.digest)
+    assert.deepEqual(restored.history, migratedCommand.history)
+    assert.deepEqual(await request(migratedV4.url, '/__runtime/commands-policy'), { ok: true })
+    console.log('Populated v3 to v4 migration recovered an interrupted command and preserved exact encrypted bytes and provider history.')
+  } finally {
+    await migratedV4.stop()
+  }
+  const migratedV5 = await start(migrationDirectory, fixture)
+  try {
+    const restored = await request<{ status: { attempts: number; evidence: string }; digest: string; history: unknown[] }>(
+      migratedV5.url, '/__runtime/command-abrupt-restart?id=' + encodeURIComponent(migratedCommand.id))
+    assert.equal(restored.status.evidence, 'ATTRIBUTED')
+    assert.equal(restored.status.attempts, 1)
+    assert.equal(restored.digest, migratedCommand.digest)
+    assert.deepEqual(restored.history, migratedCommand.history)
+    assert.deepEqual(await request(migratedV5.url, '/__runtime/migration-observed'), { ok: true })
+    console.log('Populated v4 to v5 migration preserved command encryption, authorization/projection versions, OBSERVED lock, and rollback on injected migration failure.')
+  } finally {
+    await migratedV5.stop()
+  }
+
+  const nativeDirectory = join(root, 'native')
+  await mkdir(nativeDirectory, { recursive: true })
+  await writeFile(join(nativeDirectory, '.dev.vars'), [
+    'RELAY_RUNTIME_TESTS=1', 'RELAY_RUNTIME_TOKEN=' + token, 'RELAY_RUNTIME_NATIVE=1', 'TMS_MUTATIONS_ENABLED=true',
+    'TENANT_IDENTITY_KEY=' + identityKey, 'TENANT_ENCRYPTION_KEY=' + encryptionKey, 'OPS_RESOLUTION_KEY=' + operatorKey, '',
+  ].join('\n'), { mode: 0o600 })
+  const native = await start(nativeDirectory, fixture)
+  let nativeEvidence: { originalId: string; digest: string; deadline: number }
+  try {
+    nativeEvidence = await request(native.url, '/__runtime/native-readiness')
+    console.log('Native transport selection with intercepted HTTPS fetch: operator grant, observed acknowledgment/release, fresh confirmation, recovery cutoff and stale reservation verified.')
+  } finally {
+    await native.stop()
+  }
+  const nativeRestart = await start(nativeDirectory, fixture)
+  try {
+    const restored = await request(nativeRestart.url, '/__runtime/native-restart?id=' + encodeURIComponent(nativeEvidence.originalId))
+    assert.deepEqual(restored, { digest: nativeEvidence.digest, deadline: nativeEvidence.deadline })
+    console.log('Native fixture restart preserved OBSERVED resolution, encrypted original command and recovery cutoff.')
+  } finally {
+    await nativeRestart.stop()
+  }
+
   await verifySandboxProbe(join(root, 'sandbox-probe'))
   console.log('Synthetic sandbox checked exact durable admission, scope, same-key replay and one-time consumption.')
 
@@ -323,6 +389,8 @@ try {
   }
   await scanDirectory(join(root, 'default'))
   await scanDirectory(fixtureDirectory)
+  await scanDirectory(nativeDirectory)
+  await scanDirectory(migrationDirectory)
   await scanDirectory(join(repo, 'dist'))
   console.log('All Wrangler sessions shut down. Targeted credential markers absent from runtime logs, SQLite state and browser assets.')
 } finally {
