@@ -2,7 +2,7 @@
 
 RELAY is a consent-aware delivery recovery project for the AccioJob India AI Open, Round 2, Forward Deployed Engineer track (Build). A transport management system (TMS) records failed delivery attempts as non-delivery reports (NDRs). RELAY's goal is to turn those reports into customer-confirmed recovery actions and give operators evidence that the TMS recorded the intended change.
 
-RELAY contains a React and Vite landing page and a Hono Worker. Phase 01C adds a SQLite-backed Durable Object per tenant, credential protection, and durable synthetic jobs. The frontend and Worker share one strict TypeScript repository.
+The Day 01 foundation contains a React/Vite landing page, a Hono Worker, tenant-scoped SQLite Durable Objects, encrypted credential storage, durable jobs, a typed TMS client and a deterministic command journal. Controlled sandbox verification demonstrated one authorized reattempt and one separately approved same-key replay with independent read-back. Day 02 product functionality is under development.
 
 ## Local setup
 
@@ -40,9 +40,9 @@ The Worker handler returns HTTP 200 and the following JSON for `GET /api/health`
 {"status":"ok","service":"relay","phase":"01A"}
 ```
 
-The health contract retains the Phase 01A response, which indicates that the HTTP handler is responding. The Phase 01C runtime suite independently verifies the SQLite binding, tenant isolation, persistence, and alarms. It uses three loopback Wrangler sessions, a private temporary state directory, and generated synthetic test bindings. It closes the sessions and removes the temporary state afterward. The normal Worker exposes no test routes.
+The health contract retains the Phase 01A response, which indicates that the HTTP handler is responding. The Phase 01C runtime suite independently verifies the SQLite binding, tenant isolation, persistence, and alarms. The current suite uses six loopback Wrangler sessions plus a synthetic probe, a private temporary state directory, and generated synthetic test bindings. It closes the sessions and removes the temporary state afterward. The normal Worker exposes no test routes.
 
-Live TMS, AI, deployment, and customer and operator workflows remain future work.
+Customer chat, the AI interpreter, evaluator API, operations console and deployment are planned. The default Worker exposes the health route and static frontend. Live sandbox evidence is limited to the controlled Phase 01F probe; ordinary live mutation transport remains disabled.
 
 ## Private reference material
 
@@ -55,7 +55,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the technical baseline and [docs/veri
 
 The tenant coordinator provides typed NDR page and bounded scan, shipment, and PIN lookups to trusted Worker code. There is no public TMS route. The internal client requires a tenant-bound encrypted credential and targets only the documented HTTPS sandbox origin. Phase 01D used synthetic responses exclusively.
 
-The coordinator shares a durable rolling 60-second request budget across calls for the same key. The default is 27 reservations per minute. Set the server-only `TMS_REQUESTS_PER_MINUTE` to an integer from 1 to 30 when a different cap is required. Capacity or provider cooldown can defer an operation with a safe retry timestamp. Read attempts are capped at three with a two-second per-attempt and six-second overall budget. Mutation builders produce serialized requests but do not dispatch them.
+The coordinator shares a durable rolling 60-second request budget across calls for the same key. The default is 27 reservations per minute. Set the server-only `TMS_REQUESTS_PER_MINUTE` to an integer from 1 to 30 when a different cap is required. Capacity or provider cooldown can defer an operation with a safe retry timestamp. Read attempts are capped at three with a two-second per-attempt and six-second overall budget. Mutation builders produce serialized requests. The command journal authorizes dispatch when its explicitly configured test transport is present.
 
 Run `npm run build` before `npm run test:runtime`. The runtime harness materializes the prior v1 Worker from local checkpoint `82a28c7`, creates synthetic v1 state and upgrades that state in place. A checkout must include that checkpoint for the migration test. See [TMS contracts](docs/tms-contract.md) and [verification](docs/verification.md#phase-01d-verification).
 
@@ -66,3 +66,11 @@ Run `npm run build` followed by `npm run test:runtime` in a full-history checkou
 ### Phase 01F sandbox verification
 
 The controlled local probe exercised real TMS authentication, one authorized reattempt, independent appointment read-back and one separately approved same-key replay. The appointment and timeline remained unchanged after replay. RELAY recorded the intended appointment as observed because TMS returned no attributable receipt. [Phase 01F evidence and limits](docs/phase-01f-review.md)
+
+## Foundation limits and configuration
+
+The committed [.env.example](.env.example) contains variable names with blank values. Tenant routing uses server-only `TENANT_IDENTITY_KEY` and `TENANT_ENCRYPTION_KEY` with distinct 32-byte hex keys, plus `TMS_BASE_URL` and optional `TMS_REQUESTS_PER_MINUTE`. The other example settings reserve later feature configuration. Health and landing tests generate their own synthetic settings.
+
+Run the synthetic runtime suite on macOS, Linux or WSL with the complete Git ancestry. It reads historical migration fixtures using Git objects and uses POSIX process groups for crash checks. The private live-probe script requires separately authorized credentials and operation grants. The normal regression suite injects synthetic providers.
+
+Matching provider state is recorded as OBSERVED when command attribution is unavailable. Native deployed transport, other live TMS actions, current source-level branch coverage and clean-clone installation remain verification work. [Day 01 audit](docs/phase-01g-review.md) records remaining integration findings and [Day 02 handoff](docs/day-02-handoff.md) describes the next boundaries.

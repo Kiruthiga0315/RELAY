@@ -38,3 +38,7 @@ M2 and M4 now have a local durable journal, exact synthetic mutation dispatch, a
 ## Phase 01F integration gate
 
 The controlled sandbox run verified a dedicated authenticated read, a persisted and explicitly authorized reattempt, independent appointment observation, and a separately approved same-key replay with no additional observable effect. The live and phase acceptance matrices define exactly what the probe established. Attribution, other mutations, branch coverage, deployment and later phases remain outside this evidence. [L01–L20 and G01–G30](phase-01f-review.md#acceptance-matrices)
+
+## Day 01 freeze status
+
+The foundation supports M2 and the initial controlled M4 reattempt with independently observed intended state. General live write-back, evaluator routes, multilingual orchestration, operations workflows and broader safety integration remain Day 02 or later dependencies. The audit distinguishes the historical real sandbox gate from current synthetic verification. [Day 01 acceptance](phase-01g-review.md#day-01-acceptance-matrix)

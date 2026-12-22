@@ -6,7 +6,7 @@ The Day 01 integration gate ran against one dedicated synthetic shipment through
 
 Work started on `main` at `89144f7b3f20847d8dd8c65a7dd401481d31e508` with 17 modified and seven untracked Phase 01E files. The owner authorized the local Phase 01E commit `7dcdb349f229275b3f34954becb212fcf80eb4e4`. The 24 committed files matched the prior owner-audit archive. Phase 01F changes are unstaged. Package dependencies and the normal Wrangler entry point are unchanged. The v2 specification SHA-256 is `6a8e57bdec38b6287788b12dbb212c2de7950f5d895dd12a37a7fda025d4f2fd`.
 
-The approved dedicated tenant was `RELAY-01F-synthetic-957d5720`. The synthetic AWB ends in `69E614`. The approved reattempt was **24 December 2026 IST, afternoon**, with a synthetic note. Full credentials, raw responses and runtime databases were kept out of this report. There was no remote, deployment, publication, webhook registration, paid activity, or Phase 01G work.
+The probe used one dedicated synthetic tenant and shipment. Identifiers are omitted from the publication copy. The approved reattempt was **24 December 2026 IST, afternoon**, with a synthetic note. Full credentials, raw responses and runtime databases were kept out of this report. There was no remote, deployment, publication, webhook registration, paid activity, or Phase 01G work.
 
 ## Live trace
 
@@ -122,16 +122,16 @@ The installed skills below were applied with the phase contract taking precedenc
 
 | Installed source | Contribution and evidence |
 | --- | --- |
-| `/Users/kiruthiga/.codex/skills/using-agent-skills/SKILL.md` | Selected the phase-specific workflows and read their local instructions. |
-| `/Users/kiruthiga/.codex/skills/constraint-driven-development/SKILL.md` | Preserved strict compilation, lint, existing tests, and per-operation approvals. |
-| `/Users/kiruthiga/.codex/skills/source-driven-development/SKILL.md` | Used the official local TMS contract and Cloudflare’s local runtime documentation to scope transport and RPC. [Miniflare documentation](https://developers.cloudflare.com/workers/testing/miniflare/get-started/) |
-| `/Users/kiruthiga/.codex/skills/api-contract-checker/SKILL.md` | Mapped documented and observed shipment, timeline and pagination shapes, and kept attribution unverified. |
-| `/Users/kiruthiga/.codex/skills/integration-test-planner/SKILL.md` | Exercised private Worker, SQLite Durable Object, shared journal and fake or authorized provider on the same path. |
-| `/Users/kiruthiga/.codex/skills/test-driven-development/SKILL.md` | Reproduced the appointment and stale workflow version defects before implementing the guards. |
-| `/Users/kiruthiga/.codex/skills/doubt-driven-development/SKILL.md` | Fresh-context review checked STOP cursor ownership, deferral classification, replay fingerprints and bridge deadlines. |
-| `/Users/kiruthiga/.codex/skills/systematic-debugging/SKILL.md` | Isolated socket permission and Worker/RPC transport failures before retrying the synthetic suite or live reads. |
-| `/Users/kiruthiga/.codex/skills/security-and-hardening/SKILL.md` | Scoped owner grants, fixed-origin bridge, secret-free output, local credential protection, and replay consumption. |
-| `/Users/kiruthiga/.codex/skills/code-review-and-quality/SKILL.md` | Reviewed the authorization and recovery changes against their callers and the live boundary. |
-| `/Users/kiruthiga/.codex/skills/verification-before-completion/SKILL.md` | Captured current command results, scoped privacy checks and measured provider outcomes. |
+| `~/.codex/skills/using-agent-skills/SKILL.md` | Selected the phase-specific workflows and read their local instructions. |
+| `~/.codex/skills/constraint-driven-development/SKILL.md` | Preserved strict compilation, lint, existing tests, and per-operation approvals. |
+| `~/.codex/skills/source-driven-development/SKILL.md` | Used the official local TMS contract and Cloudflare’s local runtime documentation to scope transport and RPC. [Miniflare documentation](https://developers.cloudflare.com/workers/testing/miniflare/get-started/) |
+| `~/.codex/skills/api-contract-checker/SKILL.md` | Mapped documented and observed shipment, timeline and pagination shapes, and kept attribution unverified. |
+| `~/.codex/skills/integration-test-planner/SKILL.md` | Exercised private Worker, SQLite Durable Object, shared journal and fake or authorized provider on the same path. |
+| `~/.codex/skills/test-driven-development/SKILL.md` | Reproduced the appointment and stale workflow version defects before implementing the guards. |
+| `~/.codex/skills/doubt-driven-development/SKILL.md` | Fresh-context review checked STOP cursor ownership, deferral classification, replay fingerprints and bridge deadlines. |
+| `~/.codex/skills/systematic-debugging/SKILL.md` | Isolated socket permission and Worker/RPC transport failures before retrying the synthetic suite or live reads. |
+| `~/.codex/skills/security-and-hardening/SKILL.md` | Scoped owner grants, fixed-origin bridge, secret-free output, local credential protection, and replay consumption. |
+| `~/.codex/skills/code-review-and-quality/SKILL.md` | Reviewed the authorization and recovery changes against their callers and the live boundary. |
+| `~/.codex/skills/verification-before-completion/SKILL.md` | Captured current command results, scoped privacy checks and measured provider outcomes. |
 
 Owner review files are [journal.ts](../worker/commands/journal.ts), [policy.ts](../worker/commands/policy.ts), [schema.ts](../worker/tenant/schema.ts), [coordinator.ts](../worker/tenant/coordinator.ts), [transport.ts](../worker/tms/transport.ts), [sandbox-probe.ts](../scripts/sandbox-probe.ts), [sandbox-worker.ts](../tests/runtime/sandbox-worker.ts), [sandbox-test.ts](../tests/runtime/sandbox-test.ts) and [phase-01f.test.ts](../tests/unit/phase-01f.test.ts). Implementation decisions include the test-only bridge, a seven-minute recovery deadline and the schema v4 projection cursor. No material deviation from v2. The provider contract does not establish attributable receipts or a key-retention guarantee. Branch coverage remains **NOT EVALUATED**. Phase 01G can be proposed for a separate owner decision.

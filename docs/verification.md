@@ -1,6 +1,6 @@
 # Phase 01A verification
 
-Verified on 2026-12-22 IST in `/Users/kiruthiga/RELAY`. The Mac ran macOS 15.7.3 (24G419) on arm64 with Node 24.13.0, npm 11.6.2, Git 2.56.1, and 31 GiB available at preflight.
+Verified on 2026-12-22 IST in `the local RELAY checkout`. The Mac ran macOS 15.7.3 (24G419) on arm64 with Node 24.13.0, npm 11.6.2, Git 2.56.1, and 31 GiB available at preflight.
 
 The initial directory held only the owner-provided v2 specification. Codex read the complete file and initialized a local, unborn `main` branch. The specification remains in place and is Git-ignored. The official brief, kickoff transcript, pilot ZIP, and TMS documentation were unavailable in the workspace. No comparison with those primary references was performed.
 
@@ -131,7 +131,7 @@ Abrupt process termination, eviction, production secret rotation, workflow autho
 
 # Phase 01D verification
 
-Verified on 23 December 2026 IST in `/Users/kiruthiga/RELAY` with macOS arm64, Node 24.13.0, npm 11.6.2 and Wrangler 4.177.0. Preflight found `main` at `d7f93271fbe76b1b833188b5fd4fc7e550e8266c`, the expected 13 modified and seven untracked Phase 01C files, and no remote. The 13 existing Vitest cases, build and actual Wrangler baseline passed. The owner approved the exact 20-file Phase 01C checkpoint. It was committed locally as `82a28c7e366ecefcfdb90d4d1c9c06404729362a`. Phase 01D changes remain unstaged.
+Verified on 23 December 2026 IST in `the local RELAY checkout` with macOS arm64, Node 24.13.0, npm 11.6.2 and Wrangler 4.177.0. Preflight found `main` at `d7f93271fbe76b1b833188b5fd4fc7e550e8266c`, the expected 13 modified and seven untracked Phase 01C files, and no remote. The 13 existing Vitest cases, build and actual Wrangler baseline passed. The owner approved the exact 20-file Phase 01C checkpoint. It was committed locally as `82a28c7e366ecefcfdb90d4d1c9c06404729362a`. Phase 01D changes remain unstaged.
 
 The v2 specification and project references were reviewed. The Dellivery API PDF and relevant client brief and kickoff sections were checked locally. The PDF confirmed the origin, Bearer auth, 30/min/key, Retry-After, supported requests and IST date constraints. [Contract evidence](tms-contract.md#phase-01d-contract-evidence-and-validation) separates documented fields, historical evidence, application policy and unknown schemas. No live key validation or live TMS read, write, provisioning or webhook request was performed. No mock result is reported as live evidence.
 
@@ -250,3 +250,26 @@ The Phase 01E baseline produced 81 passing Vitest cases across four files. Typec
 | `git diff --check` | 0 | No whitespace errors. |
 
 Scoped checks compared the actual live credential and application keys against Git-visible files, the tracked diff, browser assets, captured reports and the local durable state files. The full AWB was absent from the repository documentation and sanitized reports. The authoritative v2 digest matched its starting value. The source and tests use the existing installed dependency tree.
+
+## Phase 01G verification and freeze
+
+Phase 01F was committed at the owner-approved checkpoint `e7d9741ffb518bbbdc08711fb55d5e630d17d15c` from the exact 25-file audited snapshot. Phase 01G made no application or test changes. Baseline typecheck, lint, tests, build, synthetic runtime and diff check each exited 0. Vitest passed all 84 tests.
+
+The Phase 01F ledger's migration wording covered historical v1 and v2 upgraded to the current schema. A separate Phase 01G local Workerd fixture adds direct populated v3→v4 evidence. It reopened seven synthetic command scenarios from the approved v3 schema and verified preserved ciphertext, decrypted request and key, immutable authorization version, projection cursor, pending job and alarm, opt-out intent and quota data. A forced failure at the schema version update rolled back the new column. All outbound requests were disabled in this fixture. The first two fixture attempts returned local errors, including a missing test-only alarm handler, before the successful attempt.
+
+The normal runtime suite's marker scan covers its Wrangler state, captured logs and browser assets. The separate private probe's synthetic state is outside that automated scan. Phase 01G additionally checks actual known sensitive values against the sanitized source and evidence, excludes all private runtime state, and retains historical Phase 01F sanitized live evidence without repeating live calls.
+
+Manifest, lockfile and installed direct versions match. Offline npm audit reported zero advisories from an empty offline cache, so current advisory coverage remains NOT EVALUATED. Branch coverage remains NOT EVALUATED. See [Phase 01G findings and A01–A40](phase-01g-review.md) and the [Day 02 handoff](day-02-handoff.md).
+
+| Final Phase 01G command | Exit | Result |
+| --- | --- | --- |
+| `npm run typecheck` | 0 | All TypeScript configurations passed. |
+| `npm run lint` | 0 | ESLint passed with zero warnings. |
+| `npm test` | 0 | 84 tests across five files passed. |
+| `npm run build` | 0 | Production build passed. |
+| `npm run test:runtime` | 0 | Six local Wrangler sessions, SQLite persistence/migration/alarm recovery, SIGKILL recovery and synthetic private probe passed. |
+| `git diff --check` | 0 | No whitespace errors. |
+
+No application, test, dependency or authoritative specification changes occurred during Phase 01G. The final source and evidence bundle captures the actual working tree and excludes private runtime state, live markers and raw provider data. The final Day 01 documents are unstaged.
+
+The existing npm dependency inventory also lists three extraneous entries (the @emnapi runtime, Sharp WASM package and tslib). This is retained in the audit evidence. Clean installation was not repeated during the freeze.

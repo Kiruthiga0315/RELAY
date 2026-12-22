@@ -39,3 +39,7 @@ Codex applied the requested skills during a post-implementation review. It obtai
 ## Phase 01F sandbox verification
 
 Codex inspected the official local contract and used the requested engineering skills for focused regressions, workflow version fencing, bounded quota deferral and the local sandbox capability. Fresh-context Codex review identified replay-marker and bridge cancellation issues that were corrected before replay. The owner approved provisioning, the locally audited checkpoint, the exact reattempt and the separate replay. The recorded result distinguishes intended provider state from command attribution. [Skill paths, contributions and evidence](phase-01f-review.md#skill-usage-and-owner-review)
+
+## Phase 01G foundation audit
+
+Fresh-context Codex reviewers independently inspected source and tests for authorization, recovery, private bridge safety and reproducibility. The review identified P2/P3 risks and no confirmed P0/P1 Day 01 defect. A local synthetic populated-v3 migration and rollback test addressed a missing evidence path. The audit added documentation and the proposed agent policy. The owner authorized the Phase 01F checkpoint; Day 02 implementation remains unstarted. [Findings and skill usage](phase-01g-review.md)
