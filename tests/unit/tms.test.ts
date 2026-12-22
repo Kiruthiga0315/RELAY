@@ -252,7 +252,7 @@ describe('mutation preparation without a dispatch API', () => {
     expect(classifyMutation({ kind: 'transport_lost', reason: 'timeout' })).toEqual({ kind: 'write_uncertain' })
     expect(classifyMutation({ kind: 'response', status: 503 })).toEqual({ kind: 'write_uncertain' })
     expect(classifyMutation({ kind: 'response', status: 200 })).toEqual({ kind: 'response_unverified', status: 200 })
-    expect(classifyMutation({ kind: 'response', status: 422 })).toEqual({ kind: 'provider_rejected', status: 422 })
+    expect(classifyMutation({ kind: 'response', status: 422 })).toEqual({ kind: 'write_uncertain' })
     expect(classifyMutation({ kind: 'deferred', retryAt: 123 })).toEqual({ kind: 'deferred', retryAt: 123 })
     expect(classifyMutation({ kind: 'not_dispatched' })).toEqual({ kind: 'not_dispatched' })
     expect(Object.keys(fixture().client)).toEqual(['listNdrPage', 'getShipment', 'getPincodeServiceability', 'listAllNdr'])

@@ -28,8 +28,8 @@ function keyBytes(secret: string | undefined) {
   return fromHex(secret)
 }
 
-function additionalData(tenant: string) {
-  return encoder.encode(JSON.stringify(['relay:tms-credential:v1', tenant]))
+function additionalData(tenant: string, purpose: string) {
+  return encoder.encode(JSON.stringify([purpose, tenant]))
 }
 
 export async function tenantIdentity(secret: string | undefined, credential: string) {
@@ -39,23 +39,23 @@ export async function tenantIdentity(secret: string | undefined, credential: str
   return toHex(new Uint8Array(signature))
 }
 
-export async function encryptCredential(secret: string | undefined, tenant: string, credential: string): Promise<CredentialEnvelope> {
+export async function encryptCredential(secret: string | undefined, tenant: string, credential: string, purpose = 'relay:tms-credential:v1'): Promise<CredentialEnvelope> {
   const key = await crypto.subtle.importKey('raw', keyBytes(secret), 'AES-GCM', false, ['encrypt'])
   const nonce = crypto.getRandomValues(new Uint8Array(12))
   const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: nonce, additionalData: additionalData(tenant) },
+    { name: 'AES-GCM', iv: nonce, additionalData: additionalData(tenant, purpose) },
     key,
     encoder.encode(credential),
   )
   return { version: 1, nonce: toHex(nonce), ciphertext: toHex(new Uint8Array(ciphertext)) }
 }
 
-export async function decryptCredential(secret: string | undefined, tenant: string, envelope: CredentialEnvelope) {
+export async function decryptCredential(secret: string | undefined, tenant: string, envelope: CredentialEnvelope, purpose = 'relay:tms-credential:v1') {
   const key = await crypto.subtle.importKey('raw', keyBytes(secret), 'AES-GCM', false, ['decrypt'])
   try {
     if (!isCredentialEnvelope(envelope)) throw new Error('Invalid envelope')
     const plaintext = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: fromHex(envelope.nonce), additionalData: additionalData(tenant) },
+      { name: 'AES-GCM', iv: fromHex(envelope.nonce), additionalData: additionalData(tenant, purpose) },
       key,
       fromHex(envelope.ciphertext),
     )

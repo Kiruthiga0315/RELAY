@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const repo = resolve(import.meta.dirname, '../..')
@@ -16,6 +16,11 @@ const rawMarkers = [
   'synthetic-relay-runtime-rate-beta',
   'synthetic-relay-runtime-rate-gamma',
   'synthetic-relay-runtime-rate-clock',
+  'synthetic-relay-runtime-command-key',
+  'synthetic-relay-runtime-policy-key',
+  'synthetic-relay-runtime-extra-key',
+  'synthetic-relay-runtime-fence-key',
+  'SYNTHETIC-PRIVATE-ADDRESS',
 ]
 const token = randomBytes(32).toString('hex')
 const identityKey = randomBytes(32).toString('hex')
@@ -50,9 +55,9 @@ async function start(directory: string, config: unknown) {
     child.once('error', reject)
   })
 
-  async function stop() {
+  async function stop(abrupt = false) {
     if (child.pid && child.exitCode === null && child.signalCode === null) {
-      process.kill(-child.pid, 'SIGINT')
+      process.kill(-child.pid, abrupt ? 'SIGKILL' : 'SIGINT')
       const clean = await Promise.race([closed.then(() => true), delay(4_000, false, { ref: false })])
       if (!clean) {
         process.kill(-child.pid, 'SIGKILL')
@@ -61,6 +66,12 @@ async function start(directory: string, config: unknown) {
       }
     }
     const code = await closed
+    if (abrupt) {
+      assert.equal(child.signalCode, 'SIGKILL')
+      // An abrupt stop cannot clean Wrangler's compiled fixture bundles. The
+      // generated bundles embed test constants; persisted state is separate.
+      await rm(join(directory, '.wrangler', 'tmp'), { recursive: true, force: true })
+    }
     logs.push(output)
     return code
   }
@@ -107,7 +118,7 @@ async function request<T>(base: string, path: string, authorized = true): Promis
   const response = await fetch(base + path, {
     method: 'POST',
     headers: authorized ? { Authorization: `Bearer ${token}` } : {},
-    signal: AbortSignal.timeout(8_000),
+    signal: AbortSignal.timeout(25_000),
   })
   const body = await response.text()
   for (const value of sensitiveValues) assert.ok(!body.includes(value), 'Runtime response contains a credential')
@@ -123,7 +134,7 @@ async function scanDirectory(directory: string) {
     const bytes = await readFile(file)
     for (const secret of sensitiveValues) {
       const isBrowser = directory.startsWith(join(repo, 'dist'))
-      assert.ok(!bytes.includes(secret), `Credential marker found in ${isBrowser ? 'browser asset' : 'local runtime evidence'}`)
+      assert.ok(!bytes.includes(secret), `Credential marker found in ${isBrowser ? 'browser asset' : 'local runtime evidence'}: ${relative(root, file)}`)
     }
   }
 }
@@ -146,7 +157,9 @@ try {
     assert.equal(unknown.status, 404)
     assert.doesNotMatch(await unknown.text(), /<!doctype html/i)
     assert.equal((await fetch(defaultWorker.url + '/api/tms')).status, 404)
-    assert.equal((await fetch(defaultWorker.url + '/api/tms', { method: 'POST' })).status, 404)
+    for (const path of ['/api/tms', '/api/commands', '/api/authorize', '/__runtime/commands']) {
+      assert.equal((await fetch(defaultWorker.url + path, { method: 'POST' })).status, 404)
+    }
     assert.equal((await fetch(defaultWorker.url + '/__runtime/prepare', {
       method: 'POST', headers: { Authorization: `Bearer ${token}` },
     })).status, 404)
@@ -167,17 +180,23 @@ try {
   const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
   // Materialize the exact previous Worker and test fixture, then open that
   // runtime's state with the current class and unchanged Wrangler migration.
-  const checkpoint = '82a28c7e366ecefcfdb90d4d1c9c06404729362a'
-  const legacy = join(root, 'legacy')
-  const legacyFiles = ['tests/runtime/fixture.ts', 'worker/app.ts', ...['coordinator', 'credentials', 'identity', 'schema']
-    .map((name) => `worker/tenant/${name}.ts`)]
-  for (const file of legacyFiles) {
-    const output = join(legacy, file)
-    await mkdir(dirname(output), { recursive: true })
-    await writeFile(output, execFileSync('git', ['show', `${checkpoint}:${file}`], { cwd: repo }))
+  async function historicalFixture(label: string, checkpoint: string, tms = false) {
+    const legacy = join(root, label)
+    const files = ['tests/runtime/fixture.ts', 'worker/app.ts', ...['coordinator', 'credentials', 'identity', 'schema']
+      .map((name) => `worker/tenant/${name}.ts`)]
+    if (tms) files.push(...['client', 'contracts', 'errors', 'rate-limit', 'transport'].map((name) => `worker/tms/${name}.ts`))
+    for (const file of files) {
+      const output = join(legacy, file)
+      await mkdir(dirname(output), { recursive: true })
+      await writeFile(output, execFileSync('git', ['show', `${checkpoint}:${file}`], { cwd: repo }))
+    }
+    await symlink(join(repo, 'node_modules'), join(legacy, 'node_modules'))
+    return { ...fixture, main: join(legacy, 'tests/runtime/fixture.ts') }
   }
-  await symlink(join(repo, 'node_modules'), join(legacy, 'node_modules'))
-  const first = await start(fixtureDirectory, { ...fixture, main: join(legacy, 'tests/runtime/fixture.ts') })
+
+  const v1 = await historicalFixture('legacy-v1', '82a28c7e366ecefcfdb90d4d1c9c06404729362a')
+  const v2 = await historicalFixture('legacy-v2', '89144f7b3f20847d8dd8c65a7dd401481d31e508', true)
+  const first = await start(fixtureDirectory, v1)
   let before: Snapshot
   try {
     await request(first.url, '/__runtime/prepare', false)
@@ -199,7 +218,7 @@ try {
     await first.stop()
   }
 
-  const restarted = await start(fixtureDirectory, fixture)
+  const restarted = await start(fixtureDirectory, v2)
   type RateEvidence = { a: number; b: number; cooldown: number }
   let rateBefore: RateEvidence
   try {
@@ -242,12 +261,57 @@ try {
   }
 
   const rateRestart = await start(fixtureDirectory, fixture)
+  type CommandBefore = { id: string; digest: string; history: unknown[] }
+  let command: CommandBefore
   try {
     const after = await request<RateEvidence>(rateRestart.url, '/__runtime/rate-restart')
     assert.deepEqual(after, rateBefore)
-    console.log('SQLite reservations and provider cooldown survived an actual Wrangler restart.')
+    const migrated = await request<Snapshot>(rateRestart.url, '/__runtime/snapshot')
+    assert.equal(migrated.inspection.version, 3)
+    assert.deepEqual(migrated.state, before.state)
+    assert.deepEqual(migrated.followUp, before.followUp)
+    assert.equal(migrated.inspection.jobs.length, 13)
+    assert.equal(migrated.inspection.effects, 11)
+    console.log('Populated v2 to v3 migration preserved credentials, rate state, cooldown, suppression, appointment and job effects.')
+    assert.deepEqual(await request(rateRestart.url, '/__runtime/commands-policy'), { ok: true })
+    console.log('Additional policy checks: PIN freshness and binding, prepaid, STOP before dispatch, cooldown wake, tamper rejection, NDR quarantine and stale completion fencing.')
+    command = await request<CommandBefore>(rateRestart.url, '/__runtime/commands')
+    assert.equal(command.history.length, 1)
+    console.log('Native command alarm verified lost-response recovery, deduplicated confirmation, exact replay, STOP and human takeover.')
   } finally {
     await rateRestart.stop()
+  }
+
+  const commandRestart = await start(fixtureDirectory, fixture)
+  let abrupt: CommandBefore | undefined
+  try {
+    const after = await request<{ status: { attempts: number; evidence: string }; digest: string; history: unknown[] }>(
+      commandRestart.url, '/__runtime/command-restart?id=' + encodeURIComponent(command.id),
+    )
+    assert.equal(after.status.attempts, 1)
+    assert.equal(after.status.evidence, 'ATTRIBUTED')
+    assert.equal(after.digest, command.digest)
+    assert.deepEqual(after.history, command.history)
+    console.log('Clean restart recovered a simulated interrupted dispatch by GET; command envelope, request digest and key were preserved with one POST.')
+    abrupt = await request<CommandBefore>(commandRestart.url, '/__runtime/command-abrupt')
+    assert.equal(abrupt.history.length, 1)
+  } finally {
+    await commandRestart.stop(abrupt !== undefined)
+  }
+
+  assert.ok(abrupt)
+  const crashRestart = await start(fixtureDirectory, fixture)
+  try {
+    const after = await request<{ status: { attempts: number; evidence: string }; digest: string; history: unknown[] }>(
+      crashRestart.url, '/__runtime/command-abrupt-restart?id=' + encodeURIComponent(abrupt.id),
+    )
+    assert.equal(after.status.attempts, 1)
+    assert.equal(after.status.evidence, 'ATTRIBUTED')
+    assert.equal(after.digest, abrupt.digest)
+    assert.deepEqual(after.history, abrupt.history)
+    console.log('Actual SIGKILL during a synthetic POST recovered by GET after the lease; one provider effect and original key persisted.')
+  } finally {
+    await crashRestart.stop()
   }
 
   for (const output of logs) {

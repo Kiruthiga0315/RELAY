@@ -25,3 +25,13 @@ Codex verified strict type-checking, lint, the 13 existing tests, Vite build, ac
 OpenAI Codex rechecked the v2 specification, official TMS PDF, and client materials. After owner approval it committed the exact Phase 01C checkpoint as `82a28c7`. It added the GET-only TMS client, validated contracts and prepared writes, resilient transport, durable rate accounting and cooldown, schema v2 migration, synthetic Vitest tests and local Wrangler migration and restart coverage. It updated architecture, setup, API evidence, safety, security and verification documentation. No dependencies changed.
 
 Verification covered 56 Vitest tests, strict TypeScript, lint, Vite build and four Wrangler loopback sessions with injected synthetic responses. It exercised migration preservation, forced migration rollback, real rate-state restart, and the virtual rolling-minute boundary. No external credential validation occurred and live TMS compatibility remains unevaluated. Owner review of Phase 01D is pending.
+
+## 2026-12-23 · Phase 01E
+
+OpenAI Codex inspected the Phase 01D baseline and official materials, and created the owner-approved local checkpoint `89144f7`. It applied the Ponytail skill to reuse the existing SQLite coordinator, alarm, TMS contracts, encrypted credential boundary and rate limiter. It added a focused deterministic policy, encrypted command journal, synthetic dispatch and reconciliation, non-destructive application schema v3, and unit and Wrangler integration coverage. No dependencies changed.
+
+Verification used synthetic data and a test-only provider. It exercised scoped authorization, STOP and takeover, reconciliation and controlled replay, both historical SQLite migrations, clean restart, and a controlled abrupt exit during a synthetic POST. No live TMS request or external customer or deployment action occurred. Owner review of the unstaged Phase 01E changes is pending.
+
+### Phase 01E skill-assisted supplement
+
+Codex applied the requested skills during a post-implementation review. It obtained a fresh-context read-only Codex review and a targeted re-review, reproduced defects before fixing them, and reran local verification. The owner chose Codex-only review. The [review report](phase-01e-review.md#skill-usage-evidence) records verified source paths, concrete results, intentional skips, instruction conflicts and remaining limits. No external reviewer, downloaded skill script, coverage dependency or paid service was used.

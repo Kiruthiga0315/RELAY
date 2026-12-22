@@ -58,3 +58,7 @@ The tenant coordinator provides typed NDR page and bounded scan, shipment, and P
 The coordinator shares a durable rolling 60-second request budget across calls for the same key. The default is 27 reservations per minute. Set the server-only `TMS_REQUESTS_PER_MINUTE` to an integer from 1 to 30 when a different cap is required. Capacity or provider cooldown can defer an operation with a safe retry timestamp. Read attempts are capped at three with a two-second per-attempt and six-second overall budget. Mutation builders produce serialized requests but do not dispatch them.
 
 Run `npm run build` before `npm run test:runtime`. The runtime harness materializes the prior v1 Worker from local checkpoint `82a28c7`, creates synthetic v1 state and upgrades that state in place. A checkout must include that checkpoint for the migration test. See [TMS contracts](docs/tms-contract.md) and [verification](docs/verification.md#phase-01d-verification).
+
+## Phase 01E synthetic command verification
+
+Run `npm run build` followed by `npm run test:runtime` in a full-history checkout containing the Phase 01C and 01D checkpoint ancestors. The Wrangler harness exercises the deterministic authorization, SQLite journal, STOP and takeover, and independent reconciliation against an injected synthetic provider. The default Worker does not dispatch mutations. See [command lifecycle and migration fixtures](docs/command-lifecycle.md).

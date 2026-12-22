@@ -89,3 +89,7 @@ Each GET is capped at 1 MiB of decoded JSON bytes, at most three attempts, a two
 Valid Retry-After delta-seconds or canonical HTTP dates are respected. A past date does not impose a future hold. A missing or invalid 429 header defers for 60 seconds. A valid delay beyond the operation budget is returned as deferred and persists for subsequent same-key callers; extremely large deltas use the largest safely representable timestamp.
 
 Prepared writes carry kind, AWB, POST, allowlisted relative path, content type and exact serialized bytes. There is no POST transport method. Synthetic outcome classification distinguishes not dispatched, deferred, supported provider rejections, responses awaiting independent verification, and uncertain outcomes such as timeout or 5xx. Future authorized replay must use the journal's persisted body and key without reconstruction. Provider retention duration is unknown.
+
+## Phase 01E synthetic-only dispatch and reconciliation
+
+An admitted encrypted request is the sole source for the internal synthetic POST. After dispatch all non-2xx responses, including 4xx, are uncertain absent stronger provider evidence. A 2xx marks the response unverified and the body is discarded. Independent GET predicates and keyed receipt shape are recorded in the [command lifecycle](command-lifecycle.md). Synthetic address, prepaid, RTO and receipt shapes are not live contract claims. No live read, mutation or replay took place.

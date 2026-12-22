@@ -4,9 +4,9 @@ import { createReadTransport, type ReadOptions, type TransportDependencies } fro
 import type { z } from 'zod'
 
 type NdrEvent = ReadResponses['ndr']['data'][number]
-type NdrScan =
+type NdrScan = ({ conflicts?: string[] }) & (
   | { complete: true; events: NdrEvent[]; nextPage: null }
-  | { complete: false; events: NdrEvent[]; nextPage: number | null; error?: TmsFailure }
+  | { complete: false; events: NdrEvent[]; nextPage: number | null; error?: TmsFailure })
 
 export function createTmsClient(dependencies: TransportDependencies) {
   const transport = createReadTransport(dependencies)
@@ -44,24 +44,31 @@ export function createTmsClient(dependencies: TransportDependencies) {
     const { maxPages = 50, page = 1, ...query } = parsed.data
     const deadline = transport.deadline(options)
     const events = new Map<string, NdrEvent>()
+    const conflicts = new Set<string>()
+    const seen = () => conflicts.size ? { conflicts: [...conflicts] } : {}
     const visited = new Set<number>()
     let next = page
     for (let count = 0; count < maxPages; count++) {
       visited.add(next)
       const result = await listNdrPage({ ...query, page: next }, { ...options, deadline })
-      if (!result.ok) return { complete: false, events: [...events.values()], nextPage: next, error: result }
+      if (!result.ok) return { complete: false, events: [...events.values()], ...seen(), nextPage: next, error: result }
       for (const event of result.value.data) {
-        if (!events.has(event.ndr_id)) events.set(event.ndr_id, event)
+        const prior = events.get(event.ndr_id)
+        if (!prior) events.set(event.ndr_id, event)
+        else if (prior.awb !== event.awb || prior.reason_code !== event.reason_code) {
+          conflicts.add(prior.awb)
+          conflicts.add(event.awb)
+        }
       }
       const continuation = result.value.next_page
-      if (continuation === null) return { complete: true, events: [...events.values()], nextPage: null }
+      if (continuation === null) return { complete: true, events: [...events.values()], ...seen(), nextPage: null }
       if (visited.has(continuation)) return {
-        complete: false, events: [...events.values()], nextPage: null,
+        complete: false, events: [...events.values()], ...seen(), nextPage: null,
         error: failure('ndr', 'PAGINATION_CYCLE', { dispatch: 'response_received' }),
       }
       next = continuation
     }
-    return { complete: false, events: [...events.values()], nextPage: next }
+    return { complete: false, events: [...events.values()], ...seen(), nextPage: next }
   }
 
   return { listNdrPage, getShipment, getPincodeServiceability, listAllNdr }

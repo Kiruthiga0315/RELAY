@@ -30,3 +30,7 @@ The dashboard checklist shows 100 core points: discovery 10, TMS 15, conversatio
 | TMS PDF vs v2 §§4, 9 | The one-page PDF omits detailed PIN flags, response schemas and some example values present in v2 | Record the fields as earlier observations or open schemas. Independently verify before relying on them in runtime contracts. | Approval needed for later live sandbox work |
 | Registered message hook vs v2 §9 pending behavior | Dashboard describes replying after acting. It does not define an uncertain-write response | Preserve shape and avoid false success. Ask organizer how pending replies are scored before release. | Owner review of the clarification |
 | Kickoff, prepaid discussion vs v2 §§7, 9 | Kickoff says TMS sends the payment link; v2 describes use of an actual returned link | Verify the mode change and renderer contract. Only surface an authorized link actually supplied by TMS; never generate one. | No |
+
+## Phase 01E trace update
+
+M2 and M4 now have a local durable journal, exact synthetic mutation dispatch, and authenticated read-back predicates. M3 and M6 have a structured confirmation and shipment suppression boundary before any conversational interpreter is integrated. Live TMS authorization, replay and receipt shape remain verification work for Phase 01F. See the [command lifecycle](command-lifecycle.md).

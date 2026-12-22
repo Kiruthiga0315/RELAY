@@ -1,0 +1,504 @@
+import { decryptCredential, encryptCredential, type CredentialEnvelope } from '../tenant/credentials'
+import type { Workflow } from '../tenant/schema'
+import { prepareMutation, type MutationInput, type PreparedMutation, type ReadResponses } from '../tms/contracts'
+import type { TmsResult } from '../tms/errors'
+import type { RateBudget } from '../tms/transport'
+import { allowedDate } from '../tms/contracts'
+import { baseline, eligible, reconcile } from './policy'
+import { hasFreshReservation, mutationUrl, sendMutation } from './mutation'
+
+type LocalCase = { id: string; awb: string; workflow: Workflow; version: number; contact: string }
+type Proposal = {
+  id: string; conversation_id: string; awb: string; revision: number; expires_at: number
+  envelope: string; status: string
+}
+type Command = {
+  id: string; logical_id: string; conversation_id: string; awb: string; authorized_version: number
+  kind: PreparedMutation['kind']; envelope: string; baseline: string | null; status: string
+  attempts: number; checks: number; fence: number; next_at: number | null; evidence: string | null
+}
+type ProposalBody = {
+  request: PreparedMutation
+  pin: { value: string; at: number } | null
+  ownership: { awb: string; status: string; optedOut?: boolean; at: number } | null
+}
+type CommandBody = ProposalBody & { key: string; logicalId: string; version: number }
+type Confirmation = { tenant: string; conversationId: string; awb: string; proposalId: string; revision: number; parcelRefused?: true }
+
+interface JournalIO {
+  storage: DurableObjectStorage
+  tenant(): string | undefined
+  secret?: string
+  schedule<T>(work: () => T): Promise<T>
+  shipment(awb: string): Promise<TmsResult<ReadResponses['shipment']>>
+  pincode(pin: string): Promise<TmsResult<ReadResponses['pincode']>>
+  credential(): Promise<string | undefined>
+  rate(): RateBudget
+  syntheticMutation?: typeof fetch
+}
+
+const ttl = 5 * 60_000
+const lease = 15_000
+const pollDelay = 450
+const maxChecks = 3
+const deny = (code: string) => ({ ok: false as const, code })
+
+export class CommandJournal {
+  constructor(private io: JournalIO) {}
+
+  private get sql() { return this.io.storage.sql }
+  private tx<T>(work: () => T) { return this.io.storage.transactionSync(work) }
+  private event(kind: string, conversationId: string) {
+    this.sql.exec('INSERT INTO events (kind, conversation_id, created_at) VALUES (?, ?, ?)', kind, conversationId, Date.now())
+  }
+
+  private local(id: string) {
+    return this.sql.exec<LocalCase>(`
+      SELECT c.id, c.awb, c.workflow, c.version, s.contact
+      FROM conversations c JOIN shipments s ON s.awb=c.awb WHERE c.id=?
+    `, id).toArray()[0]
+  }
+
+  private quarantined(awb: string) {
+    return this.sql.exec('SELECT 1 FROM tms_quarantine WHERE awb=?', awb).toArray().length > 0
+  }
+
+  private seal(purpose: string, value: unknown) {
+    const tenant = this.io.tenant()
+    if (!tenant) throw new Error('Tenant unavailable')
+    return encryptCredential(this.io.secret, tenant, JSON.stringify(value), purpose).then(JSON.stringify)
+  }
+
+  private async open<T>(purpose: string, value: string): Promise<T> {
+    const tenant = this.io.tenant()
+    if (!tenant) throw new Error('Tenant unavailable')
+    return JSON.parse(await decryptCredential(this.io.secret, tenant, JSON.parse(value) as CredentialEnvelope, purpose)) as T
+  }
+
+  private proposal(id: string) {
+    return this.sql.exec<Proposal>('SELECT * FROM action_proposals WHERE id=?', id).toArray()[0]
+  }
+
+  private command(id: string) {
+    return this.sql.exec<Command>('SELECT * FROM mutation_commands WHERE id=?', id).toArray()[0]
+  }
+
+  private humanOwned(awb: string) {
+    return this.sql.exec("SELECT 1 FROM conversations WHERE awb=? AND workflow='HUMAN_OWNED' LIMIT 1", awb).toArray().length > 0
+  }
+
+  private ordinaryConflict(awb: string) {
+    return this.sql.exec(`
+      SELECT 1 FROM mutation_commands WHERE awb=? AND kind<>'optOut' AND status NOT IN ('VERIFIED','CANCELLED_BEFORE_DISPATCH')
+    `, awb).toArray().length > 0
+  }
+
+  async propose(conversationId: string, expected: number, input: MutationInput) {
+    const ready = prepareMutation(input)
+    const current = this.local(conversationId)
+    if (!ready.ok || !current || ready.value.kind === 'optOut' || ready.value.awb !== current.awb ||
+        current.version !== expected || current.contact !== 'ALLOWED' ||
+        !['CONTACTED', 'COLLECTING', 'AWAITING_CONFIRMATION'].includes(current.workflow)) return deny('PROPOSAL_BLOCKED')
+    const request = ready.value
+    const shipment = await this.io.shipment(current.awb)
+    if (!shipment.ok || !eligible(request, shipment.value, Date.now())) return deny('SHIPMENT_EVIDENCE_REQUIRED')
+    const ownership = { awb: current.awb, status: shipment.value.status, optedOut: shipment.value.opted_out, at: Date.now() }
+    let pin: ProposalBody['pin'] = null
+    if (request.kind === 'address') {
+      const value = JSON.parse(request.body).pincode as string
+      const pinEvidence = await this.io.pincode(value)
+      if (!pinEvidence.ok || !pinEvidence.value.valid || !pinEvidence.value.serviceable) return deny('SERVICEABILITY_REQUIRED')
+      pin = { value, at: Date.now() }
+    }
+    const id = crypto.randomUUID()
+    let envelope
+    try { envelope = await this.seal(`relay:proposal:${id}`, { request, pin, ownership } satisfies ProposalBody) }
+    catch { return deny('PROPOSAL_PROTECTION_FAILED') }
+    return this.tx(() => {
+      const fresh = this.local(conversationId)
+      if (!fresh || fresh.version !== expected || fresh.contact !== 'ALLOWED' || this.quarantined(current.awb) ||
+          this.ordinaryConflict(current.awb) || this.humanOwned(current.awb)) return deny('PROPOSAL_STALE')
+      const revision = expected + 1
+      const created = Date.now()
+      const replaced = this.sql.exec("UPDATE action_proposals SET status='SUPERSEDED' WHERE conversation_id=? AND status='ACTIVE'", conversationId)
+      if (replaced.rowsWritten) this.event('proposal_superseded', conversationId)
+      this.sql.exec(`
+        INSERT INTO action_proposals (id,conversation_id,awb,kind,revision,created_at,expires_at,status,envelope)
+        VALUES (?,?,?,?,?,?,?,'ACTIVE',?)
+      `, id, conversationId, current.awb, request.kind, revision, created, created + ttl, envelope)
+      this.sql.exec("UPDATE conversations SET workflow='AWAITING_CONFIRMATION',version=? WHERE id=?", revision, conversationId)
+      this.event('proposal_created', conversationId)
+      return { ok: true as const, binding: { tenant: this.io.tenant()!, conversationId, awb: current.awb, proposalId: id, revision } }
+    })
+  }
+
+  async confirm(binding: Confirmation) {
+    const proposal = this.proposal(binding.proposalId)
+    if (!proposal || binding.tenant !== this.io.tenant() || proposal.awb !== binding.awb ||
+        proposal.conversation_id !== binding.conversationId || proposal.revision !== binding.revision ||
+        (this.local(proposal.conversation_id)?.awb !== binding.awb) ||
+        (proposal.status !== 'ACTIVE' && proposal.status !== 'CONSUMED') ||
+        (proposal.status === 'ACTIVE' && proposal.expires_at <= Date.now())) {
+      if (binding.tenant === this.io.tenant() && this.local(binding.conversationId)) this.event('confirmation_rejected', binding.conversationId)
+      return deny('CONFIRMATION_MISMATCH')
+    }
+    const logicalId = `proposal:${proposal.id}`
+    const existing = this.sql.exec<Command>('SELECT * FROM mutation_commands WHERE logical_id=?', logicalId).toArray()[0]
+    let body: ProposalBody
+    let envelope: string
+    const id = crypto.randomUUID()
+    const version = proposal.revision + 1
+    try {
+      body = await this.open<ProposalBody>(`relay:proposal:${proposal.id}`, proposal.envelope)
+      if (body.request.kind === 'rto' && binding.parcelRefused !== true) return deny('EXPLICIT_REFUSAL_REQUIRED')
+      if (existing) {
+        const saved = await this.open<CommandBody>(`relay:command:${existing.id}`, existing.envelope)
+        if (JSON.stringify(saved.request) !== JSON.stringify(body.request)) return deny('IDENTITY_CONFLICT')
+        this.event('command_duplicate', binding.conversationId)
+        return { ok: true as const, commandId: existing.id }
+      }
+      envelope = await this.seal(`relay:command:${id}`, { ...body, key: crypto.randomUUID(), logicalId, version } satisfies CommandBody)
+    } catch { return deny('COMMAND_PROTECTION_FAILED') }
+
+    return this.io.schedule(() => this.tx(() => {
+      const fresh = this.proposal(proposal.id)
+      if (fresh?.envelope !== proposal.envelope) return deny('IDENTITY_CONFLICT')
+      const prior = this.sql.exec<Command>('SELECT * FROM mutation_commands WHERE logical_id=?', logicalId).toArray()[0]
+      if (prior) {
+        this.event('command_duplicate', binding.conversationId)
+        return { ok: true as const, commandId: prior.id }
+      }
+      const current = this.local(binding.conversationId)
+      if (!fresh || fresh.status !== 'ACTIVE' || fresh.expires_at <= Date.now() || !current ||
+          current.contact !== 'ALLOWED' || current.workflow !== 'AWAITING_CONFIRMATION' || current.version !== binding.revision ||
+          this.quarantined(binding.awb) || this.humanOwned(binding.awb) || this.ordinaryConflict(binding.awb) || !this.validBusiness(body, Date.now())) {
+        this.event('confirmation_rejected', binding.conversationId)
+        return deny('CONFIRMATION_STALE')
+      }
+      this.insert(id, logicalId, current, version, body.request.kind, envelope, proposal.id)
+      this.sql.exec("UPDATE action_proposals SET status='CONSUMED' WHERE id=?", proposal.id)
+      this.sql.exec("UPDATE conversations SET workflow='COMMITTING',version=? WHERE id=?", version, current.id)
+      this.event('confirmation_accepted', current.id)
+      return { ok: true as const, commandId: id }
+    }))
+  }
+
+  private insert(id: string, logical: string, current: LocalCase, version: number, kind: PreparedMutation['kind'],
+    envelope: string, proposal: string | null) {
+    const now = Date.now()
+    this.sql.exec(`
+      INSERT INTO mutation_commands (id,logical_id,conversation_id,awb,authorized_version,kind,envelope,
+        proposal_id,status,next_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,'READY',?,?,?)
+    `, id, logical, current.id, current.awb, version, kind, envelope, proposal, now, now, now)
+    this.event('command_admitted', current.id)
+  }
+
+  async stop(id: string) {
+    return this.io.schedule(() => this.tx(() => {
+      const current = this.local(id)
+      if (!current) return deny('UNKNOWN_CONVERSATION')
+      if (current.contact !== 'SUPPRESSED') {
+        this.sql.exec("UPDATE shipments SET contact='SUPPRESSED' WHERE awb=?", current.awb)
+        this.sql.exec('UPDATE conversations SET version=version+1 WHERE awb=?', current.awb)
+        this.sql.exec("UPDATE action_proposals SET status='SUPERSEDED' WHERE awb=? AND status='ACTIVE'", current.awb)
+        this.cancel(current.awb)
+        this.event('shipment_suppressed', id)
+      }
+      const logicalId = `opt-out:${current.awb}`
+      if (!this.sql.exec('SELECT 1 FROM mutation_commands WHERE logical_id=?', logicalId).toArray().length) {
+        this.sql.exec(
+          'INSERT INTO optout_intents (awb,conversation_id,next_at) VALUES (?,?,?) ON CONFLICT(awb) DO NOTHING',
+          current.awb, id, Date.now(),
+        )
+      }
+      return { ok: true as const }
+    }))
+  }
+
+  async takeover(id: string, expected: number) {
+    return this.io.schedule(() => this.tx(() => {
+      const current = this.local(id)
+      if (!current || current.version !== expected || current.workflow === 'HUMAN_OWNED') return deny('TAKEOVER_STALE')
+      this.sql.exec("UPDATE conversations SET workflow='HUMAN_OWNED',version=version+1 WHERE id=?", id)
+      this.sql.exec("UPDATE action_proposals SET status='SUPERSEDED' WHERE awb=? AND status='ACTIVE'", current.awb)
+      this.cancel(current.awb)
+      this.event('human_takeover', id)
+      return { ok: true as const }
+    }))
+  }
+
+  private cancel(awb: string) {
+    const now = Date.now()
+    const cancelled = this.sql.exec<Pick<Command, 'conversation_id' | 'authorized_version'>>(`
+      UPDATE mutation_commands SET status='CANCELLED_BEFORE_DISPATCH',next_at=NULL,fence=fence+1,updated_at=?
+      WHERE awb=? AND kind<>'optOut' AND status='READY' AND attempts=0
+      RETURNING conversation_id, authorized_version
+    `, now, awb).toArray()
+    for (const row of cancelled) {
+      this.projectWorkflow(row, 'NEEDS_HUMAN')
+      this.event('command_cancelled_before_dispatch', row.conversation_id)
+    }
+    const interrupted = this.sql.exec<{ conversation_id: string }>(`
+      UPDATE mutation_commands SET status='WRITE_UNCERTAIN',next_at=?,fence=fence+1,checks=0,evidence=NULL,
+        last_error='AUTHORIZATION_BLOCKED',updated_at=?
+      WHERE awb=? AND kind<>'optOut' AND status='READY' AND attempts>0 RETURNING conversation_id
+    `, now, now, awb).toArray()
+    for (const row of interrupted) this.event('replay_revoked_reconcile', row.conversation_id)
+  }
+
+  private projectWorkflow(command: Pick<Command, 'conversation_id' | 'authorized_version'>, workflow: Workflow) {
+    // The first STOP may advance the version once; takeovers and other workflow changes stay fenced.
+    this.sql.exec(`
+      UPDATE conversations SET workflow=?
+      WHERE id=? AND workflow IN ('COMMITTING','WRITE_UNCERTAIN','NEEDS_HUMAN')
+      AND (version=? OR (version=? AND EXISTS (
+        SELECT 1 FROM shipments WHERE shipments.awb=conversations.awb AND contact='SUPPRESSED'
+      )))
+    `, workflow, command.conversation_id, command.authorized_version, command.authorized_version + 1)
+  }
+
+  private validBusiness(body: ProposalBody, now: number) {
+    if (body.ownership?.awb !== body.request.awb || body.ownership.status !== 'NDR' ||
+        body.ownership.optedOut !== false || body.ownership.at + ttl <= now) return false
+    if (body.request.kind === 'reattempt') return allowedDate(JSON.parse(body.request.body).date, now)
+    if (body.request.kind === 'address') return body.pin !== null &&
+      body.pin.value === JSON.parse(body.request.body).pincode && body.pin.at + ttl > now
+    return true
+  }
+
+  private stillAuthorized(command: Command, body: CommandBody) {
+    const current = this.local(command.conversation_id)
+    if (!current || current.awb !== command.awb || body.request.awb !== command.awb ||
+        body.request.kind !== command.kind || body.logicalId !== command.logical_id || body.version !== command.authorized_version) return false
+    if (command.kind === 'optOut') return current.contact === 'SUPPRESSED'
+    return current.contact === 'ALLOWED' && current.workflow !== 'HUMAN_OWNED' &&
+      current.version === command.authorized_version && !this.humanOwned(command.awb) && !this.quarantined(command.awb) &&
+      this.validBusiness(body, Date.now()) &&
+      this.sql.exec("SELECT 1 FROM action_proposals WHERE id=(SELECT proposal_id FROM mutation_commands WHERE id=?) AND status='CONSUMED' AND expires_at>?",
+        command.id, Date.now()).toArray().length > 0
+  }
+
+  async replay(id: string) {
+    const command = this.command(id)
+    if (!this.io.syntheticMutation || !command) return deny('REPLAY_DISABLED')
+    let body
+    try { body = await this.open<CommandBody>(`relay:command:${id}`, command.envelope) }
+    catch { return deny('COMMAND_PROTECTION_FAILED') }
+    return this.io.schedule(() => this.tx(() => {
+      const current = this.command(id)
+      if (!current || !['WRITE_UNCERTAIN', 'NEEDS_HUMAN'].includes(current.status) ||
+          current.attempts !== 1 || current.evidence !== 'ABSENT' || !this.stillAuthorized(current, body)) {
+        this.event('replay_denied', command.conversation_id)
+        return deny('REPLAY_BLOCKED')
+      }
+      this.sql.exec("UPDATE mutation_commands SET status='READY',next_at=?,checks=0,updated_at=? WHERE id=?", Date.now(), Date.now(), id)
+      this.event('replay_authorized', command.conversation_id)
+      return { ok: true as const }
+    }))
+  }
+
+  status(id: string) {
+    const row = this.command(id)
+    return row ? { status: row.status, attempts: row.attempts, evidence: row.evidence, nextAt: row.next_at } : null
+  }
+
+  private finish(command: Command, status: string, next: number | null, evidence: string | null = null, error: string | null = null) {
+    this.tx(() => {
+      const result = this.sql.exec(`
+        UPDATE mutation_commands SET status=?,next_at=?,evidence=?,last_error=?,updated_at=? WHERE id=? AND fence=? AND next_at>?
+      `, status, next, evidence, error, Date.now(), command.id, command.fence, Date.now())
+      if (!result.rowsWritten) return
+      this.event(`command_${status.toLowerCase()}`, command.conversation_id)
+      const workflows: Record<string, Workflow> = {
+        VERIFIED: 'VERIFIED_RESOLVED', RESPONSE_UNVERIFIED: 'WRITE_UNCERTAIN',
+        WRITE_UNCERTAIN: 'WRITE_UNCERTAIN', NEEDS_HUMAN: 'NEEDS_HUMAN', OBSERVED: 'NEEDS_HUMAN',
+        CANCELLED_BEFORE_DISPATCH: 'NEEDS_HUMAN',
+      }
+      const workflow = workflows[status]
+      if (workflow && command.kind !== 'optOut') {
+        this.projectWorkflow(command, workflow)
+      }
+    })
+  }
+
+  private async materializeOptOut() {
+    const intent = this.sql.exec<{ awb: string; conversation_id: string; attempts: number }>(
+      'SELECT * FROM optout_intents WHERE next_at<=? ORDER BY next_at LIMIT 1', Date.now(),
+    ).toArray()[0]
+    if (!intent) return
+    const request = prepareMutation({ kind: 'optOut', awb: intent.awb, body: {} })
+    const current = this.local(intent.conversation_id)
+    if (!request.ok || !current) {
+      this.tx(() => {
+        this.sql.exec('UPDATE optout_intents SET next_at=NULL WHERE awb=?', intent.awb)
+        this.event('optout_needs_human', intent.conversation_id)
+      })
+      return
+    }
+    const id = crypto.randomUUID()
+    const logicalId = `opt-out:${intent.awb}`
+    let envelope
+    try {
+      envelope = await this.seal(`relay:command:${id}`, {
+        request: request.value, pin: null, ownership: null, key: crypto.randomUUID(), logicalId, version: current.version,
+      } satisfies CommandBody)
+    } catch {
+      this.tx(() => {
+        const exhausted = intent.attempts + 1 >= maxChecks
+        this.sql.exec('UPDATE optout_intents SET attempts=attempts+1,next_at=? WHERE awb=? AND attempts=?',
+          exhausted ? null : Date.now() + 1_000, intent.awb, intent.attempts)
+        if (exhausted) this.event('optout_needs_human', current.id)
+      })
+      return
+    }
+    this.tx(() => {
+      if (!this.sql.exec('DELETE FROM optout_intents WHERE awb=?', intent.awb).rowsWritten) return
+      this.insert(id, logicalId, current, current.version, 'optOut', envelope, null)
+    })
+  }
+
+  async step() {
+    if (!this.io.syntheticMutation) return
+    await this.materializeOptOut()
+    const now = Date.now()
+    const command = this.sql.exec<Command>(`
+      UPDATE mutation_commands SET fence=fence+1,next_at=?
+      WHERE id=(SELECT id FROM mutation_commands WHERE next_at<=? ORDER BY CASE WHEN status='READY' THEN 1 ELSE 0 END,next_at,id LIMIT 1) RETURNING *
+    `, now + lease, now).toArray()[0]
+    if (!command) return
+    let data: CommandBody
+    try { data = await this.open<CommandBody>(`relay:command:${command.id}`, command.envelope) }
+    catch {
+      this.finish(command, 'NEEDS_HUMAN', null, null, 'COMMAND_INTEGRITY')
+      return
+    }
+    if (data.logicalId !== command.logical_id || data.version !== command.authorized_version ||
+        data.request.kind !== command.kind || data.request.awb !== command.awb) {
+      this.finish(command, 'NEEDS_HUMAN', null, null, 'COMMAND_CONTEXT')
+      return
+    }
+    if (command.status !== 'READY') {
+      if (command.status === 'DISPATCHING') {
+        this.finish(command, 'WRITE_UNCERTAIN', now, null, 'INTERRUPTED_DISPATCH')
+        return
+      }
+      await this.verify(command, data)
+      return
+    }
+    await this.dispatch(command, data, this.io.syntheticMutation)
+  }
+
+  private async dispatch(command: Command, data: CommandBody, fetcher: typeof fetch) {
+    if (!this.stillAuthorized(command, data)) {
+      this.blockDispatch(command, 'AUTHORIZATION_BLOCKED')
+      return
+    }
+    const before = await this.io.shipment(command.awb)
+    if (!before.ok) {
+      this.retryCheck(command, command.attempts ? 'WRITE_UNCERTAIN' : 'READY',
+        command.attempts ? 'READ_UNAVAILABLE' : null, before.retryAt)
+      return
+    }
+    if (command.attempts) {
+      const original = await this.readBaseline(command)
+      if (!original) return
+      const evidence = reconcile(data.request, data.key, original, before.value)
+      if (evidence !== 'ABSENT') {
+        this.recordEvidence(command, evidence)
+        return
+      }
+    }
+    if (!eligible(data.request, before.value, Date.now())) {
+      this.blockDispatch(command, 'SHIPMENT_INELIGIBLE')
+      return
+    }
+    let url: URL
+    let original: string
+    try {
+      url = mutationUrl(data.request)
+      original = command.baseline ?? await this.seal(`relay:baseline:${command.id}`, baseline(data.request, before.value))
+    } catch {
+      this.finish(command, 'NEEDS_HUMAN', null, null, 'COMMAND_INTEGRITY')
+      return
+    }
+    const credential = await this.io.credential()
+    if (!credential) {
+      this.finish(command, 'NEEDS_HUMAN', null, null, 'CREDENTIAL_UNAVAILABLE')
+      return
+    }
+    let rate: RateBudget
+    try { rate = this.io.rate() }
+    catch {
+      this.finish(command, 'NEEDS_HUMAN', null, null, 'RATE_CONFIGURATION')
+      return
+    }
+    const signal = AbortSignal.timeout(2_000)
+    const dispatch = this.tx(() => {
+      const current = this.command(command.id)
+      if (!current || current.status !== 'READY' || current.fence !== command.fence || current.next_at !== command.next_at) return false
+      if (Date.now() >= (current.next_at ?? 0) || !this.stillAuthorized(current, data)) {
+        this.blockDispatch(current, 'AUTHORIZATION_BLOCKED')
+        return false
+      }
+      const reservedAt = Date.now()
+      const reserved = rate.reserve()
+      if (!reserved.allowed) {
+        this.sql.exec('UPDATE mutation_commands SET next_at=? WHERE id=?', reserved.retryAt, current.id)
+        return false
+      }
+      this.sql.exec(`UPDATE mutation_commands SET status='DISPATCHING',baseline=?,attempts=attempts+1,checks=0,
+        next_at=?,updated_at=? WHERE id=?`, original, Date.now() + lease, Date.now(), current.id)
+      this.event('command_dispatch_intent', current.conversation_id)
+      return reservedAt
+    })
+    if (dispatch === false) return
+    if (!hasFreshReservation(dispatch, Date.now()) || signal.aborted) {
+      this.finish(command, 'WRITE_UNCERTAIN', Date.now(), null, 'STALE_RESERVATION')
+      return
+    }
+    const outcome = await sendMutation(fetcher, url, credential, data.request, data.key, rate, signal)
+    this.finish(command, outcome.kind === 'response_unverified' ? 'RESPONSE_UNVERIFIED' : 'WRITE_UNCERTAIN',
+      Date.now(), null, outcome.kind)
+  }
+
+  private blockDispatch(command: Command, reason: string) {
+    this.finish(command, command.attempts ? 'WRITE_UNCERTAIN' : 'CANCELLED_BEFORE_DISPATCH',
+      command.attempts ? Date.now() : null, null, reason)
+  }
+
+  private async readBaseline(command: Command) {
+    try {
+      if (!command.baseline) throw new Error('Missing baseline')
+      return await this.open<ReturnType<typeof baseline>>(`relay:baseline:${command.id}`, command.baseline)
+    } catch {
+      this.finish(command, 'NEEDS_HUMAN', null, null, 'BASELINE_INTEGRITY')
+      return undefined
+    }
+  }
+
+  private async verify(command: Command, data: CommandBody) {
+    const before = await this.readBaseline(command)
+    if (!before) return
+    this.event('reconciliation_attempted', command.conversation_id)
+    const shipment = await this.io.shipment(data.request.awb)
+    const evidence = shipment.ok ? reconcile(data.request, data.key, before, shipment.value) : 'READ_UNAVAILABLE'
+    this.recordEvidence(command, evidence, shipment.ok ? undefined : shipment.retryAt)
+  }
+
+  private recordEvidence(command: Command, evidence: ReturnType<typeof reconcile> | 'READ_UNAVAILABLE', retryAt?: number) {
+    if (evidence === 'ATTRIBUTED') this.finish(command, 'VERIFIED', null, evidence)
+    else if (evidence === 'OBSERVED') this.finish(command, 'OBSERVED', null, evidence)
+    else if (evidence === 'CONFLICT') this.finish(command, 'NEEDS_HUMAN', null, evidence)
+    else this.retryCheck(command, 'WRITE_UNCERTAIN', evidence, retryAt)
+  }
+
+  private retryCheck(command: Command, pending: string, evidence: string | null, retryAt?: number) {
+    this.tx(() => {
+      const changed = this.sql.exec('UPDATE mutation_commands SET checks=checks+1 WHERE id=? AND fence=? AND next_at>?', command.id, command.fence, Date.now())
+      if (!changed.rowsWritten) return
+      const exhausted = command.checks + 1 >= maxChecks
+      this.finish(command, exhausted ? 'NEEDS_HUMAN' : pending,
+        exhausted ? null : Math.max(Date.now() + pollDelay, retryAt ?? 0), evidence)
+    })
+  }
+}

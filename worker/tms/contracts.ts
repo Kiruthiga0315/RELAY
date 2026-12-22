@@ -62,6 +62,8 @@ export const responseSchemas = {
     timeline: z.array(z.record(z.string(), z.unknown())),
     opted_out: z.boolean().optional(),
     next_attempt: z.unknown().optional(),
+    address: z.unknown().optional(),
+    payment_mode: z.unknown().optional(),
   }),
   pincode: z.object({ valid: z.boolean(), serviceable: z.boolean() })
     .refine(({ valid, serviceable }) => valid || !serviceable),
@@ -101,7 +103,7 @@ export type PreparedMutation = Readonly<{
   contentType: 'application/json'
 }>
 
-function allowedDate(date: string, now: number) {
+export function allowedDate(date: string, now: number) {
   if (!Number.isFinite(now) || Math.abs(now) > 8.64e15) return false
   const parts = localDate.formatToParts(now)
   const part = (name: 'year' | 'month' | 'day') => parts.find(({ type }) => type === name)?.value
@@ -111,7 +113,9 @@ function allowedDate(date: string, now: number) {
     parsed.getTime() >= today && parsed.getTime() <= today + 3 * 86_400_000 && parsed.getUTCDay() !== 0
 }
 
-export function prepareMutation(input: z.input<typeof mutationRequest>, now = Date.now()):
+export type MutationInput = z.input<typeof mutationRequest>
+
+export function prepareMutation(input: MutationInput, now = Date.now()):
   { ok: true; value: PreparedMutation } | { ok: false; code: 'INVALID_REQUEST'; dispatch: 'not_dispatched' } {
   const parsed = mutationRequest.safeParse(input)
   if (!parsed.success || (parsed.data.kind === 'reattempt' && !allowedDate(parsed.data.body.date, now))) {
@@ -133,12 +137,8 @@ export type MutationObservation =
 // Classification only. No Phase 01D code may dispatch or replay a write.
 export function classifyMutation(observation: MutationObservation) {
   if (observation.kind === 'not_dispatched' || observation.kind === 'deferred') return observation
-  if (observation.kind === 'transport_lost' || observation.status >= 500 ||
-      observation.status === 408 || observation.status < 200 || (observation.status >= 300 && observation.status < 400)) {
+  if (observation.kind === 'transport_lost' || observation.status < 200 || observation.status >= 300) {
     return { kind: 'write_uncertain' as const }
-  }
-  if ([400, 401, 403, 404, 405, 422].includes(observation.status)) {
-    return { kind: 'provider_rejected' as const, status: observation.status }
   }
   return { kind: 'response_unverified' as const, status: observation.status }
 }

@@ -1,3 +1,5 @@
+import { commandKey, policyKey, extraKey, fenceKey, nextDate, syntheticCommands, fingerprint, type SyntheticEntry } from './commands'
+import type { MutationInput } from '../../worker/tms/contracts'
 import healthApp from '../../worker/app'
 import { TenantCoordinator as Coordinator } from '../../worker/tenant/coordinator'
 import { decryptCredential, encryptCredential, tenantIdentity, type CredentialEnvelope } from '../../worker/tenant/credentials'
@@ -39,7 +41,8 @@ export class TenantCoordinator extends Coordinator {
   private upstreamCalls = 0
 
   constructor(ctx: DurableObjectState, env: TestEnv) {
-    super(ctx, env, async (input, init) => this.fakeUpstream(input, init))
+    super(ctx, env, async (input, init) => this.fakeUpstream(input, init),
+      async (input, init) => syntheticCommands(this.ctx.storage, new Request(input, init)))
   }
 
   private get sql() {
@@ -49,6 +52,9 @@ export class TenantCoordinator extends Coordinator {
   private async fakeUpstream(input: RequestInfo | URL, init?: RequestInit) {
     const request = new Request(input, init)
     const url = new URL(request.url)
+    if ([commandKey, policyKey, extraKey, fenceKey].some((credential) => request.headers.get('Authorization') === `Bearer ${credential}`)) {
+      return syntheticCommands(this.ctx.storage, request)
+    }
     const expected = [rateA, rateB, rateC].map((credential) => `Bearer ${credential}`)
     check(url.origin === tmsOrigin && request.method === 'GET' &&
       request.redirect === 'manual' && expected.includes(request.headers.get('Authorization') ?? ''),
@@ -61,6 +67,114 @@ export class TenantCoordinator extends Coordinator {
       return new Response(null, { status: 429, headers: { 'Retry-After': '120' } })
     }
     return Response.json({ valid: true, serviceable: true })
+  }
+
+  commandHistory(awb: string) {
+    return this.ctx.storage.kv.get<SyntheticEntry[]>(`history:${awb}`) ?? []
+  }
+
+  syntheticOptOut(awb: string) {
+    return this.ctx.storage.kv.get<{ opted_out?: boolean }>(`provider:${awb}`)?.opted_out === true
+  }
+
+  publishDelayedReattempt(awb: string, date: string) {
+    const prior = this.commandHistory(awb)
+    check(prior.length === 1, 'only the initial attempt provides delayed evidence')
+    this.ctx.storage.kv.put(`provider:${awb}`, {
+      awb, status: 'REATTEMPT_SCHEDULED', payment_mode: 'cod', opted_out: false,
+      next_attempt: { date, slot: 'morning' },
+      timeline: [{ id: 'delayed-receipt', idempotency_key: prior[0].key }],
+    })
+  }
+
+  async expireDispatch(id: string) {
+    const end = Date.now() + 5000
+    while (this.commandStatus(id)?.status !== 'DISPATCHING' && Date.now() < end) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    this.sql.exec("UPDATE mutation_commands SET next_at=? WHERE id=? AND status='DISPATCHING'", Date.now(), id)
+    check(this.commandStatus(id)?.status === 'DISPATCHING' &&
+      (this.commandStatus(id)?.nextAt ?? Infinity) <= Date.now(), 'expired actively dispatching lease')
+  }
+
+  async interruptSnapshot(id: string) {
+    const end = Date.now() + 5000
+    while (Date.now() < end) {
+      const history = this.commandHistory('cmd-abrupt')
+      if (history.length === 1 && this.commandStatus(id)?.status === 'DISPATCHING') {
+        return { id, digest: await this.persistedDigest(id), history }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    }
+    throw new Error('Assertion failed: active provider request was not observed')
+  }
+
+  async simulateInterrupted(id: string) {
+    const row = this.sql.exec<{ envelope: string; awb: string; status: string; baseline: string | null }>(
+      'SELECT envelope,awb,status,baseline FROM mutation_commands WHERE id=?', id,
+    ).one()
+    check(row.baseline && row.status === 'VERIFIED', 'restart seed contains dispatched command')
+    const digest = await fingerprint(row.envelope)
+    this.sql.exec("UPDATE mutation_commands SET status='DISPATCHING',next_at=? WHERE id=?", Date.now() + 6_000, id)
+    await this.ctx.storage.setAlarm(Date.now() + 6_000)
+    return { digest, awb: row.awb, history: this.commandHistory(row.awb) }
+  }
+
+  async persistedDigest(id: string) {
+    return fingerprint(this.sql.exec<{ envelope: string }>('SELECT envelope FROM mutation_commands WHERE id=?', id).one().envelope)
+  }
+
+  verifyV3Rollback() {
+    const before = this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('DROP TABLE tms_quarantine')
+        this.sql.exec('DROP TABLE tms_ndr_identity')
+        this.sql.exec('UPDATE schema_version SET version=2 WHERE id=1')
+        initializeSchema(this.ctx.storage)
+      })
+      throw new Error('Negative control unexpectedly succeeded')
+    } catch (error) {
+      check(error instanceof Error && /optout_intents.*already exists/.test(error.message), 'v3 migration rollback')
+    }
+    check(this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version === before,
+      'v3 version restored')
+    this.sql.exec('SELECT awb FROM tms_quarantine')
+  }
+
+  alterProposal(id: string, mode: 'expire' | 'tamper') {
+    if (mode === 'expire') this.sql.exec('UPDATE action_proposals SET expires_at=0 WHERE id=?', id)
+    if (mode === 'tamper') this.sql.exec("UPDATE action_proposals SET envelope='{}' WHERE id=?", id)
+  }
+
+  async editEncryptedProposal(id: string, secret: string | undefined, tenant: string, change: 'stale-pin' | 'other-pin' | 'body') {
+    const { envelope } = this.sql.exec<{ envelope: string }>('SELECT envelope FROM action_proposals WHERE id=?', id).one()
+    const purpose = `relay:proposal:${id}`
+    const data = JSON.parse(await decryptCredential(secret, tenant, JSON.parse(envelope), purpose))
+    if (change === 'stale-pin') data.pin.at = 1
+    if (change === 'other-pin') data.pin.value = '999999'
+    if (change === 'body') data.request.body = JSON.stringify({ ...JSON.parse(data.request.body), note: 'Different' })
+    const sealed = await encryptCredential(secret, tenant, JSON.stringify(data), purpose)
+    this.sql.exec('UPDATE action_proposals SET envelope=? WHERE id=?', JSON.stringify(sealed), id)
+  }
+
+  delayOutbound(ms: number) {
+    sqliteRateBudget(this.ctx.storage, 27).deferUntil(Date.now() + ms)
+  }
+
+  tamperCommand(id: string) {
+    this.sql.exec("UPDATE mutation_commands SET envelope='{}' WHERE id=?", id)
+  }
+
+  assertEncryptedJournal() {
+    const rows = this.sql.exec<{ envelope: string }>(
+      'SELECT envelope FROM action_proposals UNION ALL SELECT envelope FROM mutation_commands',
+    ).toArray()
+    check(rows.length > 0 && rows.every(({ envelope }) => {
+      const value = JSON.parse(envelope)
+      return value.version === 1 && typeof value.ciphertext === 'string' && !envelope.includes('SYNTHETIC-PRIVATE-ADDRESS') && !envelope.includes('Synthetic shared body') &&
+        !envelope.includes(commandKey) && !envelope.includes(policyKey)
+    }), 'journal contains only encrypted payloads')
   }
 
   rateEvidence() {
@@ -332,6 +446,243 @@ async function verifyRateRestart(env: TestEnv) {
   return { a: aEvidence.total, b: bEvidence.total, cooldown: bEvidence.cooldown }
 }
 
+async function waitFor(stub: DurableObjectStub<TenantCoordinator>, id: string, states: string[]) {
+  const end = Date.now() + 21_000
+  while (Date.now() < end) {
+    const status = await stub.commandStatus(id)
+    if (status && states.includes(status.status)) return status
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  throw new Error('Assertion failed: command did not reach expected state')
+}
+
+async function caseProposal(stub: DurableObjectStub<TenantCoordinator>, id: string, action: MutationInput) {
+  await stub.createCase(id, action.awb, 'synthetic-afternoon')
+  check((await stub.updateWorkflow(id, 0, 'COLLECTING')).applied, 'legal workflow transition')
+  check(!(await stub.updateWorkflow(id, 1, 'VERIFIED_RESOLVED')).applied, 'illegal workflow transition')
+  const proposal = await stub.proposeAction(id, 1, action)
+  check(proposal.ok, 'proposal admitted')
+  return proposal.binding
+}
+
+async function verifyCommands(env: TestEnv) {
+  const { stub: a, name: identity } = await rateTenant(env, commandKey)
+  const { stub: b } = await rateTenant(env, policyKey)
+  await a.verifyV3Rollback()
+  const action = (awb: string): MutationInput => ({ kind: 'reattempt', awb, body: { date: nextDate(), slot: 'afternoon', note: '' } })
+  const restart = await caseProposal(a, 'restart-case', action('cmd-lost'))
+  check(!(await b.confirmAction(restart)).ok, 'foreign tenant confirmation')
+  check(!(await a.confirmAction({ ...restart, awb: 'cmd-foreign' })).ok, 'foreign AWB confirmation')
+  check(!(await a.confirmAction({ ...restart, revision: restart.revision - 1 })).ok, 'stale confirmation')
+  const conflicting = await caseProposal(a, 'competing-case', action('cmd-lost'))
+  const [first, repeated, competitor] = await Promise.all([
+    a.confirmAction(restart), a.confirmAction(restart), a.confirmAction(conflicting),
+  ])
+  check(first.ok && repeated.ok && first.commandId === repeated.commandId && !competitor.ok,
+    'duplicate confirmation and shipment-wide exclusion')
+  check((await a.commandStatus(first.commandId))?.attempts === 0, 'journal exists before dispatch')
+  check((await waitFor(a, first.commandId, ['VERIFIED'])).evidence === 'ATTRIBUTED', 'lost response independently verified')
+  check((await a.commandHistory('cmd-lost')).length === 1, 'lost response did not cause blind replay')
+  await a.editEncryptedProposal(restart.proposalId, env.TENANT_ENCRYPTION_KEY, identity, 'body')
+  const conflictingBody = await a.confirmAction(restart)
+  check(!conflictingBody.ok && conflictingBody.code === 'IDENTITY_CONFLICT', 'conflicting replay body rejected')
+
+  const replay = await caseProposal(a, 'replay-case', action('cmd-replay'))
+  const replayCommand = await a.confirmAction(replay)
+  check(replayCommand.ok, 'replay test admitted')
+  await waitFor(a, replayCommand.commandId, ['NEEDS_HUMAN'])
+  const independent = await a.confirmAction(await caseProposal(a, 'independent', action('cmd-independent')))
+  check(independent.ok, 'unresolved command does not block an unrelated shipment')
+  await waitFor(a, independent.commandId, ['VERIFIED'])
+  check((await a.authorizeReplay(replayCommand.commandId)).ok, 'explicit replay after reconciliation')
+  check((await waitFor(a, replayCommand.commandId, ['VERIFIED'])).attempts === 2, 'bounded exact replay verified')
+  const history = await a.commandHistory('cmd-replay')
+  check(history.length === 2 && JSON.stringify(history[0]) === JSON.stringify(history[1]), 'replay key, body and path unchanged')
+  check(!(await a.authorizeReplay(replayCommand.commandId)).ok, 'verified never replayed')
+
+  const outdated = await caseProposal(b, 'outdated', action('cmd-outdated'))
+  const revised = await b.proposeAction('outdated', outdated.revision, {
+    kind: 'reattempt', awb: 'cmd-outdated', body: { date: nextDate(), slot: 'morning', note: 'Revised' },
+  })
+  check(revised.ok && !(await b.confirmAction(outdated)).ok, 'supersession invalidates exact confirmation')
+  await b.alterProposal(revised.binding.proposalId, 'expire')
+  check(!(await b.confirmAction(revised.binding)).ok, 'expired confirmation rejected')
+
+  const refused = await caseProposal(b, 'refused', { kind: 'rto', awb: 'cmd-refused', body: { reason: 'Explicit refusal' } })
+  check(!(await b.confirmAction(refused)).ok, 'silence and generic confirmation fail RTO')
+  const rto = await b.confirmAction({ ...refused, parcelRefused: true })
+  check(rto.ok, 'explicit parcel refusal authorizes RTO')
+  await waitFor(b, rto.commandId, ['VERIFIED'])
+
+  await a.createCase('isolation-shadow', 'cmd-during')
+  const opted = await caseProposal(b, 'during', action('cmd-during'))
+  const inFlight = await b.confirmAction(opted)
+  check(inFlight.ok, 'race command admitted')
+  await waitFor(b, inFlight.commandId, ['DISPATCHING'])
+  const suppressed = await b.suppressShipment('during')
+  check(suppressed?.contact === 'SUPPRESSED' && suppressed.appointment === 'synthetic-afternoon', 'STOP during dispatch preserved appointment')
+  check((await b.takeOver('during', suppressed.version)).ok, 'human takeover during dispatch')
+  check(!(await b.confirmAction({ ...opted, proposalId: 'unknown' })).ok, 'stale agent could not regain control')
+  check((await waitFor(b, inFlight.commandId, ['VERIFIED'])).evidence === 'ATTRIBUTED', 'in-flight recovery persisted under takeover')
+  check((await b.getCase('during'))?.workflow === 'HUMAN_OWNED', 'reconciliation did not erase human control')
+  check((await a.getCase('isolation-shadow'))?.contact === 'ALLOWED', 'STOP remained tenant-local')
+  await b.suppressShipment('during')
+  const sameShipment = await b.createCase('follow-up-during', 'cmd-during')
+  check(sameShipment?.contact === 'SUPPRESSED', 'new conversation remains suppressed')
+  await b.updateWorkflow('follow-up-during', 0, 'COLLECTING')
+  check(!(await b.proposeAction('follow-up-during', 1, { kind: 'rto', awb: 'cmd-during', body: { reason: 'STOP' } })).ok, 'STOP did not authorize RTO')
+  const limit = Date.now() + 5000
+  while (!(await b.syntheticOptOut('cmd-during')) && Date.now() < limit) {
+    await new Promise((resolve) => setTimeout(resolve, 40))
+  }
+  check((await b.syntheticOptOut('cmd-during')), 'external synthetic opt-out synchronized')
+  check((await b.commandHistory('cmd-during')).filter(({ path }) => path.endsWith('/opt-out')).length === 1, 'duplicate STOP deduplicated')
+  const unavailable = await b.confirmAction(await caseProposal(b, 'unavailable', action('cmd-read-unavailable')))
+  check(unavailable.ok, 'read-unavailable case admitted')
+  check((await waitFor(b, unavailable.commandId, ['NEEDS_HUMAN'])).evidence === 'READ_UNAVAILABLE' &&
+    (await b.commandHistory('cmd-read-unavailable')).length === 1, 'failed verification read escalated without repeating POST')
+
+  await a.assertEncryptedJournal()
+  await b.assertEncryptedJournal()
+  return { id: first.commandId, ...(await a.simulateInterrupted(first.commandId)) }
+}
+
+async function verifyAdditionalPolicy(env: TestEnv) {
+  const { stub, name } = await rateTenant(env, extraKey)
+  const address = { line1: 'SYNTHETIC-PRIVATE-ADDRESS', landmark: 'Test Gate', city: 'Example', pincode: '123456' }
+  const awb = 'cmd-address'
+  await stub.createCase('address-case', awb)
+  await stub.updateWorkflow('address-case', 0, 'COLLECTING')
+  const action = { kind: 'address', awb, body: address } as const
+  check(!(await stub.proposeAction('address-case', 1, { ...action, body: { ...address, pincode: '000000' } })).ok,
+    'negative PIN serviceability')
+  const stale = await stub.proposeAction('address-case', 1, action)
+  check(stale.ok, 'address proposal with positive serviceability')
+  await stub.editEncryptedProposal(stale.binding.proposalId, env.TENANT_ENCRYPTION_KEY, name, 'stale-pin')
+  check(!(await stub.confirmAction(stale.binding)).ok, 'stale PIN rejected')
+  const mismatched = await stub.proposeAction('address-case', stale.binding.revision, action)
+  check(mismatched.ok, 'revised address proposal')
+  await stub.editEncryptedProposal(mismatched.binding.proposalId, env.TENANT_ENCRYPTION_KEY, name, 'other-pin')
+  check(!(await stub.confirmAction(mismatched.binding)).ok, 'mismatched PIN rejected')
+  const protectedProposal = await stub.proposeAction('address-case', mismatched.binding.revision, action)
+  check(protectedProposal.ok, 'address proposal persisted')
+  await stub.assertEncryptedJournal()
+  await stub.alterProposal(protectedProposal.binding.proposalId, 'tamper')
+  check(!(await stub.confirmAction(protectedProposal.binding)).ok, 'unauthenticated proposal rejected')
+
+  const prepaid = await caseProposal(stub, 'prepaid', { kind: 'paymentMode', awb: 'cmd-prepaid', body: { mode: 'prepaid' } })
+  const prepaidCommand = await stub.confirmAction(prepaid)
+  check(prepaidCommand.ok, 'prepaid command admitted')
+  await waitFor(stub, prepaidCommand.commandId, ['VERIFIED'])
+  const afterSuccess = await stub.suppressShipment('prepaid')
+  check(afterSuccess?.contact === 'SUPPRESSED' && afterSuccess.appointment === 'synthetic-afternoon' &&
+    (await stub.commandStatus(prepaidCommand.commandId))?.status === 'VERIFIED', 'STOP after success preserved operation')
+
+  const stopFirst = await caseProposal(stub, 'stop-first', {
+    kind: 'reattempt', awb: 'cmd-stop-before', body: { date: nextDate(), slot: 'morning', note: '' },
+  })
+  const stopCommand = await stub.confirmAction(stopFirst)
+  check(stopCommand.ok, 'STOP before dispatch test admitted')
+  await stub.suppressShipment('stop-first')
+  await waitFor(stub, stopCommand.commandId, ['CANCELLED_BEFORE_DISPATCH'])
+  check((await stub.getCase('stop-first'))?.workflow === 'NEEDS_HUMAN', 'STOP projected cancelled workflow without dispatch')
+  check((await stub.commandHistory('cmd-stop-before')).every(({ path }) => path.endsWith('/opt-out')), 'STOP blocked ordinary POST')
+
+  const queued = await caseProposal(stub, 'queued', {
+    kind: 'reattempt', awb: 'cmd-deferred', body: { date: nextDate(), slot: 'morning', note: '' },
+  })
+  await stub.delayOutbound(650)
+  const deferred = await stub.confirmAction(queued)
+  check(deferred.ok && (await stub.commandHistory('cmd-deferred')).length === 0, 'provider cooldown prevents dispatch')
+  await waitFor(stub, deferred.commandId, ['VERIFIED'])
+
+  const vulnerable = await caseProposal(stub, 'protected', {
+    kind: 'reattempt', awb: 'cmd-tampered', body: { date: nextDate(), slot: 'morning', note: '' },
+  })
+  const protectedCommand = await stub.confirmAction(vulnerable)
+  check(protectedCommand.ok, 'command stored')
+  await stub.tamperCommand(protectedCommand.commandId)
+  await waitFor(stub, protectedCommand.commandId, ['NEEDS_HUMAN'])
+  check((await stub.commandHistory('cmd-tampered')).length === 0, 'command integrity failure blocked POST')
+
+  const tenant = await rateTenant(env, policyKey)
+  const unknown = await tenant.stub.createCase('unknown', 'cmd-unknown')
+  check(unknown !== null, 'unknown provider fixture')
+  await tenant.stub.updateWorkflow('unknown', 0, 'COLLECTING')
+  check(!(await tenant.stub.proposeAction('unknown', 1, {
+    kind: 'rto', awb: 'cmd-unknown', body: { reason: 'Synthetic' },
+  })).ok, 'unknown state does not authorize')
+  check(!(await tenant.stub.confirmAction({
+    tenant: tenant.name, proposalId: 'fabricated', conversationId: 'unknown', awb: 'cmd-unknown', revision: 2,
+  })).ok, 'fabricated evidence untrusted')
+  await tenant.stub.scanTmsNdr({ status: 'open' })
+  await tenant.stub.createCase('quarantine', 'cmd-quarantined')
+  await tenant.stub.updateWorkflow('quarantine', 0, 'COLLECTING')
+  check(!(await tenant.stub.proposeAction('quarantine', 1, {
+    kind: 'rto', awb: 'cmd-quarantined', body: { reason: 'Synthetic' },
+  })).ok, 'conflicting NDR identity quarantined')
+  const { stub: fenced } = await rateTenant(env, fenceKey)
+  const fencedProposal = await caseProposal(fenced, 'fenced', {
+    kind: 'reattempt', awb: 'cmd-fenced', body: { date: nextDate(), slot: 'morning', note: '' },
+  })
+  const fencedCommand = await fenced.confirmAction(fencedProposal)
+  check(fencedCommand.ok, 'fence test command admitted')
+  await fenced.expireDispatch(fencedCommand.commandId)
+  await fenced.replayAlarm()
+  await waitFor(fenced, fencedCommand.commandId, ['VERIFIED'])
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  check((await fenced.commandStatus(fencedCommand.commandId))?.status === 'VERIFIED' &&
+    (await fenced.commandHistory('cmd-fenced')).length === 1, 'stale dispatch completion fenced')
+  const expiredReplay = await fenced.authorizeReplay(fencedCommand.commandId)
+  check(!expiredReplay.ok, 'verified or stale command cannot replay')
+  const timeoutProposal = await caseProposal(fenced, 'timeout', {
+    kind: 'reattempt', awb: 'cmd-timeout', body: { date: nextDate(), slot: 'morning', note: '' },
+  })
+  const timeout = await fenced.confirmAction(timeoutProposal)
+  check(timeout.ok, 'timeout test admitted')
+  await waitFor(fenced, timeout.commandId, ['VERIFIED'])
+  check((await fenced.commandHistory('cmd-timeout')).length === 1, 'synthetic effect survived timeout with no retry')
+
+  const sameBody: MutationInput = {
+    kind: 'address', awb: 'cmd-new-command',
+    body: { line1: 'Synthetic shared body', landmark: 'Gate', city: 'Example', pincode: '123456' },
+  }
+  const earlier = await fenced.confirmAction(await caseProposal(fenced, 'new-first', sameBody))
+  check(earlier.ok, 'first address command admitted')
+  await waitFor(fenced, earlier.commandId, ['VERIFIED'])
+  const later = await fenced.confirmAction(await caseProposal(fenced, 'new-second', sameBody))
+  check(later.ok && later.commandId !== earlier.commandId, 'later authorization creates a new command')
+  await waitFor(fenced, later.commandId, ['OBSERVED'])
+  const sameHistory = await fenced.commandHistory(sameBody.awb)
+  check(sameHistory.length === 2 && sameHistory[0].digest === sameHistory[1].digest &&
+    sameHistory[0].key !== sameHistory[1].key, 'same bytes with new authorization get a distinct key')
+  await fenced.assertEncryptedJournal()
+
+  const takeover = await caseProposal(fenced, 'human-first', {
+    kind: 'reattempt', awb: 'cmd-human-first', body: { date: nextDate(), slot: 'morning', note: '' },
+  })
+  check((await fenced.takeOver('human-first', takeover.revision)).ok, 'takeover accepted before confirmation')
+  check(!(await fenced.confirmAction(takeover)).ok, 'takeover invalidated the previously active proposal')
+
+  const delayedDate = nextDate()
+  const invalidReplay = await fenced.confirmAction(await caseProposal(fenced, 'invalid-replay', {
+    kind: 'reattempt', awb: 'cmd-replay-invalid', body: { date: delayedDate, slot: 'morning', note: '' },
+  }))
+  check(invalidReplay.ok, 'invalid replay test admitted')
+  await waitFor(fenced, invalidReplay.commandId, ['NEEDS_HUMAN'])
+  await fenced.delayOutbound(400)
+  check((await fenced.authorizeReplay(invalidReplay.commandId)).ok, 'replay was authorized before STOP')
+  await fenced.suppressShipment('invalid-replay')
+  check(!(await fenced.authorizeReplay(invalidReplay.commandId)).ok, 'STOP blocked replay after absent effect')
+  await fenced.publishDelayedReattempt('cmd-replay-invalid', delayedDate)
+  const recovered = await waitFor(fenced, invalidReplay.commandId, ['VERIFIED'])
+  check(recovered.attempts === 1 && (await fenced.getCase('invalid-replay'))?.workflow === 'VERIFIED_RESOLVED',
+    'STOP retained first-attempt reconciliation and projected its verified workflow')
+  check((await fenced.commandHistory('cmd-replay-invalid')).filter(({ path }) => path.endsWith('/reattempt')).length === 1,
+    'STOP after replay approval did not dispatch another ordinary mutation')
+  return { ok: true }
+}
+
 export default {
   async fetch(request: Request, env: TestEnv) {
     const url = new URL(request.url)
@@ -343,6 +694,25 @@ export default {
     try {
       switch (url.pathname) {
         case '/__runtime/prepare': return Response.json(await prepare(env))
+        case '/__runtime/commands-policy': return Response.json(await verifyAdditionalPolicy(env))
+        case '/__runtime/commands': return Response.json(await verifyCommands(env))
+        case '/__runtime/command-abrupt': {
+          const { stub } = await rateTenant(env, commandKey)
+          const proposal = await caseProposal(stub, 'abrupt', {
+            kind: 'reattempt', awb: 'cmd-abrupt', body: { date: nextDate(), slot: 'morning', note: '' },
+          })
+          const result = await stub.confirmAction(proposal)
+          check(result.ok, 'abrupt restart command admitted')
+          return Response.json(await stub.interruptSnapshot(result.commandId))
+        }
+        case '/__runtime/command-restart':
+        case '/__runtime/command-abrupt-restart': {
+          const id = url.searchParams.get('id')
+          check(id && /^[0-9a-f-]{36}$/.test(id), 'synthetic restart ID')
+          const { stub } = await rateTenant(env, commandKey)
+          const status = await waitFor(stub, id, ['VERIFIED'])
+          return Response.json({ status, digest: await stub.persistedDigest(id), history: await stub.commandHistory(url.pathname.endsWith('abrupt-restart') ? 'cmd-abrupt' : 'cmd-lost') })
+        }
         case '/__runtime/rate-setup': return Response.json(await verifyRateSetup(env))
         case '/__runtime/rate-restart': return Response.json(await verifyRateRestart(env))
         case '/__runtime/snapshot': return Response.json(await snapshot(env))

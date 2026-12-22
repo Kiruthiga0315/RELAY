@@ -1,11 +1,7 @@
-export const workflows = [
-  'NEW', 'CONTACTED', 'COLLECTING', 'AWAITING_CONFIRMATION', 'COMMITTING',
-  'VERIFIED_RESOLVED', 'NEEDS_HUMAN', 'WRITE_UNCERTAIN', 'CLOSED_NO_REPLY',
-  'CLOSED_REFUSAL', 'CLOSED_ABUSE', 'HUMAN_OWNED',
-] as const
+import { workflows } from '../commands/policy'
+export type { Workflow } from '../commands/policy'
 
-export type Workflow = typeof workflows[number]
-export const schemaVersion = 2
+export const schemaVersion = 3
 
 export function initializeSchema(storage: DurableObjectStorage) {
   storage.transactionSync(() => {
@@ -13,7 +9,7 @@ export function initializeSchema(storage: DurableObjectStorage) {
     sql.exec('CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)')
     const current = sql.exec<{ version: number }>('SELECT version FROM schema_version WHERE id = 1').toArray()[0]
     if (current?.version === schemaVersion) return
-    if (current && current.version !== 1) throw new Error('Unsupported tenant schema version')
+    if (current && current.version !== 1 && current.version !== 2) throw new Error('Unsupported tenant schema version')
 
     if (!current) {
       sql.exec(`
@@ -60,7 +56,7 @@ export function initializeSchema(storage: DurableObjectStorage) {
     `)
       sql.exec('INSERT INTO schema_version (id, version) VALUES (1, 1)')
     }
-    sql.exec(`
+    if (!current || current.version === 1) sql.exec(`
       CREATE TABLE tms_attempts (
         id INTEGER PRIMARY KEY,
         reserved_at INTEGER NOT NULL
@@ -70,6 +66,53 @@ export function initializeSchema(storage: DurableObjectStorage) {
         id INTEGER PRIMARY KEY CHECK (id = 1),
         until_ms INTEGER NOT NULL
       );
+    `)
+    sql.exec(`
+      CREATE TABLE tms_quarantine (awb TEXT PRIMARY KEY NOT NULL);
+      CREATE TABLE tms_ndr_identity (id TEXT PRIMARY KEY NOT NULL, awb TEXT NOT NULL, reason TEXT);
+      CREATE TABLE optout_intents (
+        awb TEXT PRIMARY KEY REFERENCES shipments(awb),
+        conversation_id TEXT NOT NULL REFERENCES conversations(id),
+        next_at INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE action_proposals (
+        id TEXT PRIMARY KEY NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id),
+        awb TEXT NOT NULL REFERENCES shipments(awb),
+        kind TEXT NOT NULL CHECK (kind IN ('reattempt','address','paymentMode','rto')),
+        revision INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE','SUPERSEDED','CONSUMED')),
+        envelope TEXT NOT NULL,
+        UNIQUE(conversation_id, revision)
+      );
+      CREATE UNIQUE INDEX active_proposal ON action_proposals(conversation_id) WHERE status = 'ACTIVE';
+      CREATE TABLE mutation_commands (
+        id TEXT PRIMARY KEY NOT NULL,
+        logical_id TEXT NOT NULL UNIQUE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id),
+        awb TEXT NOT NULL REFERENCES shipments(awb),
+        proposal_id TEXT UNIQUE REFERENCES action_proposals(id),
+        kind TEXT NOT NULL CHECK (kind IN ('reattempt','address','paymentMode','rto','optOut')),
+        authorized_version INTEGER NOT NULL,
+        envelope TEXT NOT NULL,
+        baseline TEXT,
+        status TEXT NOT NULL CHECK (status IN ('READY','DISPATCHING','RESPONSE_UNVERIFIED',
+          'WRITE_UNCERTAIN','OBSERVED','VERIFIED','NEEDS_HUMAN','CANCELLED_BEFORE_DISPATCH')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        checks INTEGER NOT NULL DEFAULT 0,
+        fence INTEGER NOT NULL DEFAULT 0,
+        next_at INTEGER,
+        evidence TEXT,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX ordinary_shipment_command ON mutation_commands(awb)
+        WHERE kind <> 'optOut' AND status NOT IN ('VERIFIED','CANCELLED_BEFORE_DISPATCH');
+      CREATE INDEX due_mutation_command ON mutation_commands(next_at) WHERE next_at IS NOT NULL;
     `)
     sql.exec('UPDATE schema_version SET version = ? WHERE id = 1', schemaVersion)
   })

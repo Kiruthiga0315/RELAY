@@ -119,3 +119,7 @@ Use SQLite transactions for local compare-and-set on ownership, consent, proposa
 Bound TMS work per key, pace polling and retries, and prioritize interactive validation and reconciliation. The TMS client's read-back independently compares the intended state and relevant timeline. If the result stays uncertain, report pending and retain the command for exact replay or manual resolution. Alarms wake the tenant for bounded poll, one-reminder and reconciliation jobs. Webhook delivery is a hint and does not replace polling.
 
 See [security policy](docs/security.md), [safety invariants](docs/safety-invariants.md), and [TMS contract](docs/tms-contract.md). Actual Worker execution and the SQLite foundation are verified locally. TMS transport, real reminders, command journaling, interpretation, and end-user workflows remain planned.
+
+## Phase 01E implementation
+
+The existing Durable Object also coordinates typed proposals, scoped confirmation, shipment-level mutation exclusivity and a fenced command journal. SQLite schema v3 adds encrypted proposals and commands, durable opt-out intents and NDR conflict quarantine. The same alarm coordinates synthetic jobs and scheduled command recovery. The normal Worker has no live mutation transport. See the [command lifecycle](docs/command-lifecycle.md) for transitions, attribution and migration details.

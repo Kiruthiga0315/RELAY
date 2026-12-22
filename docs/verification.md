@@ -175,3 +175,63 @@ Negative controls covered admission before dispatch, reservation of every attemp
 | S09–S12 | PASS | No public mutation execution, no real TMS traffic, scoped marker scans passed, and Phase 01C runtime checks preserved. |
 
 All Wrangler testing was local with a controlled temporary persistence directory. Synthetic responses came from the dedicated fixture's injected fetch. Scoped marker checks covered public HTTP responses, temp SQLite state and logs, built browser assets, Git eligibility, and absence of representative secret files. No paid infrastructure, customer outreach, publication or deployment occurred.
+
+# Phase 01E verification
+
+Verified on 23 December 2026 IST. The starting Phase 01D checkpoint was unstaged on `main` at `82a28c7e366ecefcfdb90d4d1c9c06404729362a`. The 56 existing Vitest cases, strict type checks, lint, build and local Wrangler harness passed before changes. The owner approved the exact 18-file Phase 01D checkpoint, committed locally as `89144f7b3f20847d8dd8c65a7dd401481d31e508`. Phase 01E changes are unstaged. The v2 specification digest remained unchanged. The official Dellivery PDF, client brief and kickoff constraints were checked locally. No provider endpoint was called.
+
+| Command | Exit | Observed result |
+| --- | --- | --- |
+| `npm run typecheck` | 0 | Strict browser, Worker, tooling, and test checks passed. |
+| `npm run lint` | 0 | Zero warnings or errors. |
+| `npm test` | 0 | 76 cases across four Vitest files. All 56 previous cases still pass; the ambiguous HTTP 422 assertion now expects uncertain rather than definitive rejection. Twenty new policy, evidence, envelope and synthetic one-attempt transport cases passed. |
+| `npm run build` | 0 | Existing frontend built; output asset names unchanged. |
+| `git diff --check` and scoped Git/privacy checks | 0 | The specification and dependencies were unchanged, and no Phase 01E files were staged. |
+| `npm run test:runtime` with approved loopback permissions | 0 | Six local Wrangler sessions exercised populated v1→v2→v3 state, command policy and alarms, clean restart and an actual controlled SIGKILL of a test process. All remaining sessions closed and scoped marker checks passed. |
+| Live sandbox compatibility, actual provider idempotency retention and live mutation attribution | Not run | NOT EVALUATED. All provider behavior was synthetic. |
+
+The earlier harness exposed two fixture defects: a migration rollback probe collided with the wrong test table after adding the NDR identity table, and the stale-lease probe depended on separate RPC calls staying within a short dispatch window. The collision is now deliberately created at a known DDL step, and the stale-lease probe observes and expires the lease inside one test RPC.
+
+The scheduler uses the pre-existing SQLite alarm and per-key quota machinery. All writes in the harness use the fixed synthetic provider rather than network TMS access. The production Hono Worker has no outbound mutation transport. Test-only routes bind to the isolated fixture and its ephemeral authorization token. The synthetic provider's receipt model is deliberately labeled and must not be treated as a live contract. See the [command lifecycle and evidence rules](command-lifecycle.md).
+
+## Phase 01E scenario traceability
+
+The runtime harness checks A01–A13 across workflow edges, exact binding, expiry and supersession, foreign tenant/AWB, absent structured confirmation, fabricated references, unknown eligibility, duplicate admission and STOP without another confirmation. O01–O12 cover prepared and admitted supported operations, strict dates and dispatch-time eligibility, fresh exact-PIN evidence, documented prepaid mode, explicit refusal and suppression independent of shipment appointment.
+
+J01–J12 cover atomic admitted state before dispatch, identity and ciphertext across restart, exact same-body/key replay, duplicate and conflicting-body controls, same bytes under a legitimately new authorization, envelope authentication, concurrent same-AWB exclusion and unrelated shipments proceeding. T01–T13 cover the internal-only dispatcher, path constraints, correct header/body, rate/cooldown, stale reservation, timeout, loss, 5xx and 4xx classification, 2xx awaiting independent evidence, and no automatic POST replay.
+
+R01–R16 cover fresh GET, exact supported reattempt, wrong date/slot, pre-existing state, exact address, prepaid mode, recognized RTO and opt-out, unknown/read-failed/conflicting evidence, and verification or replay outcomes. Live field mappings remain NOT EVALUATED. S01–S11 cover suppression before admission and before/during/after dispatch, opt-out deduplication and shipment scope, takeover invalidation and reconciliation, and tenant isolation.
+
+D01–D15 cover fresh schema, the actual v1→v2→v3 chain, stored quota/cooldown and shipment/job preservation, forced rollback, original identity and bytes across restart, duplicate alarm behavior, interrupted recovery before any replay, fencing, a cooldown alarm, and escalation on exhausted reconciliation. P01–P10 cover absent public routes, no journal plaintext credentials or exposed command/proposal payloads, scoped sentinel scans, no live TMS or customer outreach, and preserved Phase 01D regressions.
+
+The synthetic provider has separate read and write behavior. It can commit, lose or delay responses, hide one GET result, return 5xx before or after effect, reject conflicting same-key bytes, and return malformed shipment observations. These cases establish local behavior under the modeled conditions, not actual provider semantics.
+
+
+## Phase 01E interruption evidence
+
+The final Wrangler run covered two distinct recovery cases.
+
+- **Clean restart with a planted interrupted lease.** A synthetic write already had one effect. The fixture staged a `DISPATCHING` row and restarted with the same SQLite state. Recovery reconciled by GET, retained the authenticated envelope and key, and sent no additional POST.
+- **Actual process interruption.** A separate synthetic POST persisted its effect and entered a response delay. The harness observed the durable dispatch state and one recorded provider call, then sent SIGKILL to its own detached test Wrangler process group. A new Wrangler session reopened the same SQLite directory and reconciled after the lease. It retained the original journal digest and provider key and observed one effect and one POST.
+
+The first abrupt-stop run recovered correctly but the privacy scan found a literal synthetic sentinel in a generated test bundle left in Wrangler's temporary build directory by the kill. The harness now cleans that generated directory after the deliberate kill. It still scans captured output, runtime logs, SQLite state and browser assets. The final run exited zero. Real provider timeouts, receipt shape, visibility delay and key retention remain unverified.
+
+## Phase 01E supplement verification
+
+The [skill-assisted owner report](phase-01e-review.md) preserves E01–E40 and records the actual skill paths, adversarial findings, assumptions, limits, and corrections. The supplement followed the original implementation. Its negative tests were written before the targeted fixes.
+
+| Command or check | Exit | Observed result |
+| --- | --- | --- |
+| `npm test -- tests/unit/command-policy.test.ts`, before targeted fixes | 1 | Reproduced missing negative evidence, keyed mismatch misclassification, pre-aborted provider invocation, reused event IDs, and non-null appointment classification in successive focused runs. |
+| `npm run test:runtime`, before workflow fix | 1 | Reproduced a STOP-cancelled case left in COMMITTING. |
+| `npm test -- tests/unit/command-policy.test.ts`, after fixes | 0 | 25 focused cases passed. |
+| `npm run typecheck` | 0 | Strict checks passed. |
+| `npm run lint` | 0 | Zero warnings and errors. |
+| `npm test` | 0 | 81 passed across four files. Five tests added during the supplement; the previous suite remains. |
+| `npm run build` | 0 | Production frontend built successfully. |
+| `npm run test:runtime` with loopback approval | 0 | Six Wrangler sessions verified migrations, STOP after queued replay, delayed first-attempt reconciliation without a second ordinary POST, verified and cancelled workflow projection, same-key replay, and clean and abrupt recovery. All sessions shut down and scoped marker scans passed. |
+| `git diff --check`, cached diff check, and scoped constraints/privacy checks | 0 | No test skips, added suppressions, dependency changes, private artifacts, staged changes or v2 content changes. |
+| Critical decision-core branch coverage | NOT EVALUATED | Vitest provider unavailable in installed dependencies. Native Node experiment produced an empty source-file coverage table for the Vitest-transformed files. No dependency installed. |
+| Live provider, frontend changes, release and Phase 01F | NOT EVALUATED | Outside the supplemental scope. |
+
+Fresh-context Codex findings were independently checked against the working tree. The owner selected Codex-only review. Public Cloudflare references were read for SQLite transaction and alarm semantics.
