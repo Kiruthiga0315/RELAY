@@ -89,3 +89,42 @@ No count discrepancies were found. All allowlisted top-level fields were present
 | Git status and privacy review | 0 | No staging, commits or remotes. No private archives, official records, screenshots or credentials eligible for staging. Synthetic sentinels stayed out of inspection results. |
 
 No paid services, TMS calls, tenant creation, customer outreach, cloud deployment, hosted model access or application evaluation took place. Actual Worker execution, Durable Object state and alarms, mutation handling and runtime safety remain unverified. Open contract decisions include in-app voice bonus eligibility, exact response/error details the TMS PDF omits, and evaluator handling of pending write verification. These concern later feature and release gates.
+
+# Phase 01C verification
+
+Verified across 22–23 December 2026 IST. The Phase 01A/01B preflight matched the prior report: unborn `main`, 28 untracked files, no staged files or remotes. Strict type-checking, lint, all 13 tests and Vite build passed before changes. The owner explicitly approved the inspected 28-file local baseline. Commit `d7f93271fbe76b1b833188b5fd4fc7e550e8266c` was created on `main` on 22 December. Phase 01C changes remain unstaged. The authoritative v2 specification retained its original SHA-256 digest. Phase 01A/01B source and verification documents were reviewed; official technical references used in this phase were Cloudflare's SQLite storage, alarm, migration and asset-routing documentation.
+
+Clarification for the Phase 01B inspector: `validRecords` counts JSON lines that parse to objects. It does not imply full business-schema validation.
+
+## Commands and evidence
+
+| Command or check | Exit | Result |
+| --- | --- | --- |
+| `npm run typecheck` | 0 | Frontend, Worker, Node harness, and runtime fixture checked under strict TypeScript. |
+| `npm run lint` | 0 | No warnings or errors. |
+| `npm test` | 0 | Exactly 13 tests in two suites: eight health checks and five synthetic pilot checks. The health tests use the same Hono app as Wrangler. |
+| `npm run build` | 0 | Vite built the existing React frontend. Asset names were unchanged. |
+| `npm run test:runtime` in the default sandbox | 1 | Loopback listener denied with EPERM. |
+| `npm run test:runtime` with approved local listener permissions | 0 | Three Wrangler 4.177.0 sessions started on loopback and shut down. Default Worker returned HTTP 200 for health and built HTML and 404 for the unknown API and test path. The tenant fixture and restarted instance used the same isolated SQLite state directory. |
+| `git check-ignore`, manifest comparison, Git diff and sentinel checks | 0 for check harness | Sample local runtime/secret/private paths ignored. No dependency or lockfile changes. No staged Phase 01C changes. No scoped secret hits in runtime logs, persistent state, public HTTP outputs or built assets. |
+
+Wrangler ran with `dev --local --ip 127.0.0.1 --port 0 --inspector-port 0 --persist-to <temporary-state> --config <temporary-config>`. The harness creates temp configs from the checked-in binding and migration and uses an isolated test entry for synthetic tenant RPC. Wrangler reported `env.TENANTS (TenantCoordinator)` in local mode. The fixture required an ephemeral token and temporary Worker bindings. It did not expose arbitrary SQL, routing or decrypted credential data. No remote resources or account were required.
+
+The first fixture session persisted two isolated tenants, identical case IDs, a shipment appointment and suppression, and 13 jobs including three simulated leased records and one cancelled row. The second fixture session used the same state path and confirmed schema v1, case versions, appointment, suppression, job rows and initial alarm deadline before work started. Actual scheduled wakes produced ten new synthetic event rows in batches of at most three; one seeded prior event stayed unique. One simulated interrupted lease completed on attempt two, one prior effect was deduplicated, an exhausted lease failed, and a cancelled job ran zero times. After terminal processing the alarm was empty. Explicit replay added no effect. All sessions stopped and the test persistence was removed.
+
+## Runtime scenario evidence
+
+| Scenario | Status | Observation |
+| --- | --- | --- |
+| R01–R04 | PASS | Three actual local starts, exact HTTP health contract, 404 unknown API with a navigation Accept header, namespace confirmed by Wrangler and RPC. |
+| T01–T05 | PASS | Stable identity, distinct storage for same case/AWB, rejected foreign read/update/bind, and rejected missing/malformed identity material. Missing-binding input was an explicit negative control. |
+| D01–D05 | PASS | SQLite schema v1, idempotent init and duplicate admission, unsupported-version rejection, cross-request and cross-process persistence. |
+| D06–D08 | PASS | Foreign-key rollback left no partial shipment; stale write rejected; one parallel write and one corresponding audit event. |
+| K01–K07 | PASS | Worker crypto round trip, distinct nonce and ciphertext, tampered ciphertext and tenant context rejected, wrong/malformed/missing keys rejected, at-rest envelope authenticated and targeted marker absent. |
+| Consent C01–C05 | PASS | Workflow write preserved contact; suppression preserved workflow and appointment; survived another request, new conversation on the same AWB, and process restart. |
+| J01–J04 | PASS | Persistent admission, duplicate-key identity, earliest wake-up and real native alarm execution. |
+| J05–J08 | PASS | Seeded-effect and duplicate-wake controls, maximum batch of three, automatic re-arming to completion. |
+| J09–J11 | PASS | Simulated lease recovery across clean restart, terminal and exhausted rows did not repeat, cancelled row remained unexecuted. |
+| P01–P05 | PASS | Default config returned 404 for fixture path; unauthorized fixture access rejected; scoped Git and asset scans; only synthetic fixture values; no TMS or outreach. |
+
+Abrupt process termination, eviction, production secret rotation, workflow authorization, external credential and shipment ownership validation, real customer contact, live TMS, cloud deployment and cross-shipment customer identity were not evaluated. The interrupted job check deliberately seeded a leased row before a clean process restart. It is not evidence of recovering an external side effect.

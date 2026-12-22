@@ -4,5 +4,6 @@
     "lib": ["ES2022"],
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "tests", "scripts"]
+  "include": ["vite.config.ts", "tests", "scripts"],
+  "exclude": ["tests/runtime/fixture.ts"]
 }

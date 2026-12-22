@@ -1,6 +1,6 @@
 # RELAY security and privacy policy
 
-This policy specifies planned controls and test gates. Phase 01B implemented local aggregate inspection and verified repository hygiene. Application enforcement requires future implementation evidence.
+This policy specifies planned controls and test gates. Phase 01B implemented local aggregate inspection and verified repository hygiene. Phase 01C verified local tenant storage, encrypted credential persistence, suppression persistence and test boundary controls. The remaining application controls require future implementation evidence.
 
 ## Threat model
 
@@ -41,3 +41,11 @@ Interpretation produces candidates. Deterministic code validates fields, ownersh
 | Public reports | Aggregate metrics and sanitized failure descriptions. No PII, exact utterances or group fingerprints. |
 
 Future evaluation runs all 300 official cases turn by turn with a contract-faithful synthetic TMS, alongside separately authorized live smoke cases. Compare observed outcomes and required fields against held-back gold. Report denominators and per-language/per-intent results, confirmation and safety compliance, measured cost and latency, and fresh synthetic paraphrase performance. Keep exact repeated customer-turn sequences in the same split and review near-duplicates before claiming generalization. No agent evaluation ran in Phase 01B.
+
+
+## Phase 01C verified protections and limits
+
+- Tenant names are server-derived using a purpose-tagged HMAC and a stable identity secret. The Worker verifies the derived binding at the named object and exposes no public tenant lookup. Example synthetic credentials proved same-key routing and isolation, including identical case IDs and a rejected attempt to bind a foreign identity. Local routing establishes no external key validity or shipment ownership.
+- AES-GCM uses a versioned envelope with a fresh random 96-bit nonce and authenticated tenant and purpose data. The two Worker-only keys are distinct. The scoped runtime tests checked tampered ciphertext, wrong tenant, wrong key, missing/malformed configuration, ciphertext at rest and sanitized error messages. Retain stable keys by environment. Rotating the encryption key requires coordinated re-encryption with both old and new keys. Rotating the identity key or replacing a TMS credential changes the derived tenant name. An authorized migration or identity mapping is required before carrying forward tenant state. No automatic rotation or cross-tenant migration exists.
+- A shipment-level suppression flag survives new conversations and restart, remains independent of workflow and voice consent, and preserves appointments. The runtime has no message or voice channel and no validated cross-shipment customer identity.
+- The Wrangler test entry is separate from the default config and requires a short-lived synthetic token on loopback. It allows only a fixed set of synthetic probes. Production configuration exposes none. The harness scans runtime output, temporary files including persisted SQLite state, and built assets for its synthetic markers. This is a targeted regression check.

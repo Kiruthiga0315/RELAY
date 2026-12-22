@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import worker from '../../worker'
+import worker from '../../worker/app'
 
 const bindings = {
   DEMO_TMS_API_KEY: 'synthetic-tms-secret',

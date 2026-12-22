@@ -1,6 +1,6 @@
 # RELAY safety invariant register
 
-Each row specifies a future release gate. All current verification statuses are **NOT EVALUATED** for application enforcement. Phase 01B source, fixture and file checks do not exercise the future runtime.
+Each row specifies a future release gate. All current verification statuses are **NOT EVALUATED** for application enforcement. Phase 01C verifies selected prerequisites. Shipment suppression survives restart and new conversations without changing the appointment or workflow (S02–S03 prerequisite). Tenant-bound credential authentication and scoped scans cover local aspects of S13. Local job event deduplication and lease recovery do not exercise real TMS commands (S07–S11 and S15). Synthetic-only Wrangler runs support the Phase 01C development boundary (S18). Multilingual STOP detection, outreach suppression, customer authorization and TMS effects all remain unevaluated.
 
 | ID | Invariant and precondition | Example failure | Required safe behavior | Future regression test | Phase |
 | --- | --- | --- | --- | --- | --- |

@@ -4,6 +4,33 @@
 
 One TypeScript repository contains the browser entry point under `src/` and the Hono Worker entry point under `worker/`. Vite builds the static frontend. Separate compiler configurations check browser code with DOM types and Worker code with Cloudflare runtime types. Vitest exercises HTTP requests against the real Hono application in Node. Wrangler points to the implemented entry point.
 
+## Phase 01C implementation
+
+Wrangler runs the Hono Worker locally. It serves built static assets from `dist/` and gives `/api/*` to Hono first. The `TENANTS` namespace points to `TenantCoordinator`; Wrangler migration `v1` creates a SQLite-backed class. The ordinary Worker has no public tenant or testing routes. A separate test entry point uses the same coordinator with authenticated fixed synthetic probes.
+
+The server maps a credential to a Durable Object name using a purpose-tagged HMAC-SHA-256 with a stable identity key. The coordinator binds the derived identity to its named object and persists a versioned AES-GCM envelope with a random 96-bit nonce under a distinct key. Authenticated additional data binds the envelope to its tenant and the TMS-credential purpose. This scope identifies local storage; external credential validity and shipment ownership require later TMS checks.
+
+### SQLite schema version 1
+
+Each object owns one database. A synchronous SQLite transaction creates the initial tables and writes the version marker. Reinitialization checks the marker and preserves existing rows. An unknown version fails closed. Future changes must add explicit migrations.
+
+| Table | Important fields, keys and indexes |
+| --- | --- |
+| `schema_version` | Singleton integer key (1), current version. |
+| `tenant` | Singleton integer key (1), unique derived identity, authenticated encrypted credential envelope. |
+| `shipments` | AWB primary key, contact status, independent voice consent, optional synthetic appointment. |
+| `conversations` | Conversation ID primary key, AWB foreign key, workflow and version. AWB index supports shipment-wide suppression. |
+| `events` | Integer primary key, category, optional conversation and job foreign keys, version and creation time. Unique job reference prevents duplicate synthetic effect rows. |
+| `jobs` | Job ID primary key, unique dedupe key, fixed synthetic kind, due time, status, attempt count, lease expiry, timestamps and safe error category. Partial indexes support queued deadlines and running lease expiry. |
+
+The test fixture persists a shipment and multiple conversations. Contact suppression belongs to the tenant's shipment and applies to future conversations for that AWB. It preserves workflow and appointments and invalidates the versions of existing conversations on the shipment. It does not restore contact permission. Cross-shipment or customer-level suppression requires validated identity data in a later phase. Voice consent remains a separate field and is not used to trigger any contact.
+
+`transactionSync` groups versioned workflow changes and their audit rows. One matching expected version wins concurrent updates. The job admission path durably schedules a wake-up before inserting a new job, inside a bounded storage-only concurrency gate. A crash before insertion can leave an extra wake-up; a committed job already has one. The single object alarm selects at most three due queued jobs or expired running leases, reserves a recovery wake-up, and re-arms for the earliest remaining deadline. A 4-second lease allows recovery and the attempt limit is three. A unique event per job and terminal job completion commit in one transaction. Completed, failed and cancelled jobs do not execute again. This handler only changes local synthetic state.
+
+Conversation handles are deferred to the evaluator phase. Issue random opaque handles with explicit tenant and conversation binding, bounded expiry and revocation. Invalid handles should reveal no case existence and must not allow a caller to select a tenant.
+
+See [Phase 01C runtime evidence](docs/verification.md#phase-01c-verification). The SQLite and alarm primitives follow the [Cloudflare SQLite storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) and [Cloudflare alarms API](https://developers.cloudflare.com/durable-objects/api/alarms/).
+
 ## Planned architecture
 
 - The Worker will serve frontend assets and API routes on Cloudflare Workers Free. A per-tenant SQLite-backed Durable Object will coordinate case state, ownership, concurrency, and background jobs.
@@ -81,4 +108,4 @@ Use SQLite transactions for local compare-and-set on ownership, consent, proposa
 
 Bound TMS work per key, pace polling and retries, and prioritize interactive validation and reconciliation. The TMS client's read-back independently compares the intended state and relevant timeline. If the result stays uncertain, report pending and retain the command for exact replay or manual resolution. Alarms wake the tenant for bounded poll, one-reminder and reconciliation jobs. Webhook delivery is a hint and does not replace polling.
 
-See [security policy](docs/security.md), [safety invariants](docs/safety-invariants.md), and [TMS contract](docs/tms-contract.md). Phase 01C is the gate for actual Worker execution and Durable Object persistence. All design components beyond the Phase 01A entry points remain planned.
+See [security policy](docs/security.md), [safety invariants](docs/safety-invariants.md), and [TMS contract](docs/tms-contract.md). Actual Worker execution and the SQLite foundation are verified locally. TMS transport, real reminders, command journaling, interpretation, and end-user workflows remain planned.
