@@ -31,6 +31,16 @@ Conversation handles are deferred to the evaluator phase. Issue random opaque ha
 
 See [Phase 01C runtime evidence](docs/verification.md#phase-01c-verification). The SQLite and alarm primitives follow the [Cloudflare SQLite storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/) and [Cloudflare alarms API](https://developers.cloudflare.com/durable-objects/api/alarms/).
 
+## Phase 01D implementation
+
+The tenant coordinator authenticates the encrypted credential with tenant AAD, checks that its HMAC identity matches the named object, and creates a GET-only client privately. RPC returns read results, never decrypted credentials. The client validates documented requests, encodes path segments and queries, hard-pins the official HTTPS origin, and does not follow redirects. Reads cover NDR paging, shipment status/timeline, and PIN serviceability.
+
+NDR scans follow numeric `next_page` through `null`. They detect cursor cycles within a scan and preserve the first observed record for each `ndr_id`. Distinct events with the same AWB remain separate. The page budget defaults to 50 (maximum 100) per invocation and the operation deadline covers all pages. An unfinished scan returns partial events and either a candidate continuation or a terminal pagination error. Future durable callers must dedupe across independent resumed invocations and keep their own continuation history.
+
+Application schema v2 atomically adds `tms_attempts` and its time index plus singleton `tms_cooldown`. The stable per-key object reserves just before dispatch using `transactionSync`. It prunes expired entries and returns a retry timestamp when the configured rolling count or cooldown would be exceeded. The default of 27 leaves three requests of headroom against the official limit. The maximum accepted setting is 30. A valid provider `Retry-After` is persisted without shortening; a missing or invalid 429 header gets a conservative 60-second cooldown. The allocator controls RELAY reservations, including read retries. Other applications sharing the key and requests already in flight are outside its control. There is no network wait inside a SQLite transaction or concurrency block.
+
+Only safe GET methods have a transport path. Mutation builders validate and serialize exact bodies, while the write-outcome classifier evaluates synthetic observations without making requests. Phase 01E must persist those exact bytes and a stable idempotency key and establish authorization and independent reconciliation before any execution path exists.
+
 ## Planned architecture
 
 - The Worker will serve frontend assets and API routes on Cloudflare Workers Free. A per-tenant SQLite-backed Durable Object will coordinate case state, ownership, concurrency, and background jobs.

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const repo = resolve(import.meta.dirname, '../..')
@@ -12,6 +12,10 @@ const health = { status: 'ok', service: 'relay', phase: '01A' }
 const rawMarkers = [
   'synthetic-relay-runtime-credential-alpha',
   'synthetic-relay-runtime-credential-beta',
+  'synthetic-relay-runtime-rate-alpha',
+  'synthetic-relay-runtime-rate-beta',
+  'synthetic-relay-runtime-rate-gamma',
+  'synthetic-relay-runtime-rate-clock',
 ]
 const token = randomBytes(32).toString('hex')
 const identityKey = randomBytes(32).toString('hex')
@@ -141,6 +145,8 @@ try {
     const unknown = await fetch(defaultWorker.url + '/api/unknown', { headers: { Accept: 'text/html', 'Sec-Fetch-Mode': 'navigate' } })
     assert.equal(unknown.status, 404)
     assert.doesNotMatch(await unknown.text(), /<!doctype html/i)
+    assert.equal((await fetch(defaultWorker.url + '/api/tms')).status, 404)
+    assert.equal((await fetch(defaultWorker.url + '/api/tms', { method: 'POST' })).status, 404)
     assert.equal((await fetch(defaultWorker.url + '/__runtime/prepare', {
       method: 'POST', headers: { Authorization: `Bearer ${token}` },
     })).status, 404)
@@ -159,7 +165,19 @@ try {
     'TENANT_IDENTITY_KEY=' + identityKey, 'TENANT_ENCRYPTION_KEY=' + encryptionKey, '',
   ].join('\n'), { mode: 0o600 })
   const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
-  const first = await start(fixtureDirectory, fixture)
+  // Materialize the exact previous Worker and test fixture, then open that
+  // runtime's state with the current class and unchanged Wrangler migration.
+  const checkpoint = '82a28c7e366ecefcfdb90d4d1c9c06404729362a'
+  const legacy = join(root, 'legacy')
+  const legacyFiles = ['tests/runtime/fixture.ts', 'worker/app.ts', ...['coordinator', 'credentials', 'identity', 'schema']
+    .map((name) => `worker/tenant/${name}.ts`)]
+  for (const file of legacyFiles) {
+    const output = join(legacy, file)
+    await mkdir(dirname(output), { recursive: true })
+    await writeFile(output, execFileSync('git', ['show', `${checkpoint}:${file}`], { cwd: repo }))
+  }
+  await symlink(join(repo, 'node_modules'), join(legacy, 'node_modules'))
+  const first = await start(fixtureDirectory, { ...fixture, main: join(legacy, 'tests/runtime/fixture.ts') })
   let before: Snapshot
   try {
     await request(first.url, '/__runtime/prepare', false)
@@ -182,6 +200,8 @@ try {
   }
 
   const restarted = await start(fixtureDirectory, fixture)
+  type RateEvidence = { a: number; b: number; cooldown: number }
+  let rateBefore: RateEvidence
   try {
     const after = await request<Snapshot>(restarted.url, '/__runtime/snapshot')
     assert.deepEqual(after.state, before.state)
@@ -189,7 +209,10 @@ try {
     assert.deepEqual(after.followUp, before.followUp)
     assert.equal(after.inspection.effects, 1)
     assert.deepEqual(after.inspection.jobs, before.inspection.jobs)
-    assert.equal(after.inspection.version, before.inspection.version)
+    assert.equal(before.inspection.version, 1)
+    assert.equal(after.inspection.version, 2)
+    assert.equal(after.inspection.workflowEvents, before.inspection.workflowEvents)
+    assert.equal(after.inspection.conversations, before.inspection.conversations)
     assert.equal(after.inspection.nextAlarm, before.inspection.nextAlarm)
     const finished = await poll(async () => {
       const actual = await request<Snapshot>(restarted.url, '/__runtime/snapshot')
@@ -210,14 +233,28 @@ try {
     assert.deepEqual(repeated.inspection, finished.inspection)
     console.log('Clean restart preserved case, appointment, consent and queued/leased jobs. Scheduled alarms produced ten effects in batches of at most three.')
     console.log('Interrupted lease recovered, a seeded prior effect was deduplicated, exhausted and cancelled jobs did not execute, and explicit duplicate processing added no effect.')
+    rateBefore = await request<RateEvidence>(restarted.url, '/__runtime/rate-setup')
+    assert.equal(rateBefore.a, 27)
+    assert.equal(rateBefore.b, 3)
+    console.log('v1 to v2 migration preserved state. Fresh v2 tenant tests verified 27 of 36 concurrent admissions, two charged retry attempts and shared 429 cooldown.')
   } finally {
     await restarted.stop()
+  }
+
+  const rateRestart = await start(fixtureDirectory, fixture)
+  try {
+    const after = await request<RateEvidence>(rateRestart.url, '/__runtime/rate-restart')
+    assert.deepEqual(after, rateBefore)
+    console.log('SQLite reservations and provider cooldown survived an actual Wrangler restart.')
+  } finally {
+    await rateRestart.stop()
   }
 
   for (const output of logs) {
     for (const secret of sensitiveValues) assert.ok(!output.includes(secret), 'Runtime stdout contains a credential')
   }
-  await scanDirectory(root)
+  await scanDirectory(join(root, 'default'))
+  await scanDirectory(fixtureDirectory)
   await scanDirectory(join(repo, 'dist'))
   console.log('All Wrangler sessions shut down. Targeted credential markers absent from runtime logs, SQLite state and browser assets.')
 } finally {

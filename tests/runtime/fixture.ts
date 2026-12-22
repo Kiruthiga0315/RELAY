@@ -2,7 +2,9 @@ import healthApp from '../../worker/app'
 import { TenantCoordinator as Coordinator } from '../../worker/tenant/coordinator'
 import { decryptCredential, encryptCredential, tenantIdentity, type CredentialEnvelope } from '../../worker/tenant/credentials'
 import { resolveTenant, type TenantEnv } from '../../worker/tenant/identity'
-import { initializeSchema } from '../../worker/tenant/schema'
+import { initializeSchema, schemaVersion } from '../../worker/tenant/schema'
+import { sqliteRateBudget, rateLimit } from '../../worker/tms/rate-limit'
+import { tmsOrigin } from '../../worker/tms/contracts'
 
 interface TestEnv extends Omit<TenantEnv, 'TENANTS'> {
   TENANTS: DurableObjectNamespace<TenantCoordinator>
@@ -12,6 +14,10 @@ interface TestEnv extends Omit<TenantEnv, 'TENANTS'> {
 
 const credentialA = 'synthetic-relay-runtime-credential-alpha'
 const credentialB = 'synthetic-relay-runtime-credential-beta'
+const rateA = 'synthetic-relay-runtime-rate-alpha'
+const rateB = 'synthetic-relay-runtime-rate-beta'
+const rateC = 'synthetic-relay-runtime-rate-gamma'
+const rateClock = 'synthetic-relay-runtime-rate-clock'
 
 function check(condition: unknown, scenario: string): asserts condition {
   if (!condition) throw new Error(`Assertion failed: ${scenario}`)
@@ -30,6 +36,86 @@ async function reject(operation: () => unknown, expected: string) {
 // This class is exported only by the dedicated test Worker. Test methods expose
 // fixed synthetic observations and never accept SQL or arbitrary object identifiers.
 export class TenantCoordinator extends Coordinator {
+  private upstreamCalls = 0
+
+  constructor(ctx: DurableObjectState, env: TestEnv) {
+    super(ctx, env, async (input, init) => this.fakeUpstream(input, init))
+  }
+
+  private get sql() {
+    return this.ctx.storage.sql
+  }
+
+  private async fakeUpstream(input: RequestInfo | URL, init?: RequestInit) {
+    const request = new Request(input, init)
+    const url = new URL(request.url)
+    const expected = [rateA, rateB, rateC].map((credential) => `Bearer ${credential}`)
+    check(url.origin === tmsOrigin && request.method === 'GET' &&
+      request.redirect === 'manual' && expected.includes(request.headers.get('Authorization') ?? ''),
+    'synthetic outbound boundary')
+    this.upstreamCalls += 1
+    if (url.pathname === '/v1/pincodes/222222' && this.upstreamCalls === 1) {
+      return new Response(null, { status: 503 })
+    }
+    if (url.pathname === '/v1/pincodes/333333') {
+      return new Response(null, { status: 429, headers: { 'Retry-After': '120' } })
+    }
+    return Response.json({ valid: true, serviceable: true })
+  }
+
+  rateEvidence() {
+    const { total } = this.sql.exec<{ total: number }>('SELECT COUNT(*) AS total FROM tms_attempts').one()
+    const cooldown = this.sql.exec<{ until_ms: number }>('SELECT until_ms FROM tms_cooldown WHERE id = 1').toArray()[0]?.until_ms
+    return { total, cooldown, calls: this.upstreamCalls }
+  }
+
+  verifyRateWindowAndMigrationFailure() {
+    let clock = 123_456
+    const budget = sqliteRateBudget(this.ctx.storage, 30, () => clock)
+    for (let i = 0; i < 30; i++) check(budget.reserve().allowed, 'rolling-window reservation')
+    const denied = budget.reserve()
+    check(!denied.allowed && denied.retryAt === clock + 60_001, 'conservative retry timestamp')
+    clock += 60_000
+    check(!budget.reserve().allowed, 'inclusive rolling-minute bound')
+    clock += 1
+    check(budget.reserve().allowed && this.rateEvidence().total === 1, 'expired reservations cleaned')
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('DROP TABLE tms_attempts')
+        this.sql.exec('UPDATE schema_version SET version = 1 WHERE id = 1')
+        // tms_cooldown still exists, so the upgrade fails after creating prior DDL.
+        initializeSchema(this.ctx.storage)
+      })
+      throw new Error('Negative control unexpectedly succeeded')
+    } catch (error) {
+      check(error instanceof Error && /tms_cooldown.*already exists/.test(error.message), 'migration collision')
+    }
+    check(this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version === schemaVersion &&
+      this.rateEvidence().total === 1, 'migration rollback preserved version and rows')
+  }
+
+  async rejectCredentialChanges(secret: string | undefined, identity: string) {
+    const { credential_envelope: original } = this.sql.exec<{ credential_envelope: string }>(
+      'SELECT credential_envelope FROM tenant WHERE id = 1',
+    ).one()
+    const request = { operation: 'pincode', pincode: '111111' } as const
+    const originalEnvelope = JSON.parse(original) as CredentialEnvelope
+    const tampered = { ...originalEnvelope, ciphertext: (originalEnvelope.ciphertext[0] === '0' ? '1' : '0') + originalEnvelope.ciphertext.slice(1) }
+    const wrongTenant = await encryptCredential(secret, 'different-context', rateC)
+    const wrongIdentity = await encryptCredential(secret, identity, rateA)
+    const before = this.rateEvidence()
+    try {
+      for (const envelope of [tampered, wrongTenant, wrongIdentity]) {
+        this.sql.exec('UPDATE tenant SET credential_envelope = ? WHERE id = 1', JSON.stringify(envelope))
+        const result = await this.readTms(request)
+        check(!result.ok && (result.code === 'CONFIGURATION_ERROR' || result.code === 'AUTHENTICATION_FAILED'),
+          'credential rejected before dispatch')
+      }
+    } finally {
+      this.sql.exec('UPDATE tenant SET credential_envelope = ? WHERE id = 1', original)
+    }
+    check(this.rateEvidence().total === before.total && this.rateEvidence().calls === before.calls, 'no admission or dispatch for bad envelope')
+  }
   async inspect() {
     const { version } = this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one()
     const jobs = this.sql.exec<{ key: string; status: string; attempts: number; due: number }>(
@@ -71,7 +157,7 @@ export class TenantCoordinator extends Coordinator {
       unsupportedRejected = error instanceof Error && error.message === 'Unsupported tenant schema version'
     }
     check(unsupportedRejected, 'unsupported schema rejected')
-    check(this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version === 1, 'version rollback')
+    check(this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version === schemaVersion, 'version rollback')
     let rejected = false
     try {
       this.ctx.storage.transactionSync(() => {
@@ -186,9 +272,64 @@ async function snapshot(env: TestEnv) {
   const followUp = await a.getCase('follow-up')
   const separate = await b.getCase('shared-case')
   const inspection = await a.inspect()
+  const stored = await a.verifyEncryptedStorage(env.TENANT_ENCRYPTION_KEY, identity)
+  check(stored.authenticated && !stored.containsPlaintext, 'migrated encrypted credential authenticates')
   return {
     state, followUp, separate, inspection,
   }
+}
+
+async function rateTenant(env: TestEnv, credential: string) {
+  await resolveTenant(env, credential)
+  const name = await tenantIdentity(env.TENANT_IDENTITY_KEY, credential)
+  return { stub: env.TENANTS.getByName(name), name }
+}
+
+async function verifyRateSetup(env: TestEnv) {
+  const invalid = ['31', '0', '27.5', 'NaN']
+  for (const value of invalid) await reject(() => rateLimit(value), 'Invalid TMS rate configuration')
+  const { stub: a } = await rateTenant(env, rateA)
+  const { stub: again } = await rateTenant(env, rateA)
+  const { stub: b } = await rateTenant(env, rateB)
+  const { stub: c, name } = await rateTenant(env, rateC)
+  const { stub: boundary } = await rateTenant(env, rateClock)
+  const unbound = env.TENANTS.getByName('synthetic-unbound')
+  const noKey = await unbound.readTms({ operation: 'pincode', pincode: '111111' })
+  check(!noKey.ok && noKey.code === 'CONFIGURATION_ERROR' && noKey.dispatch === 'not_dispatched', 'missing stored key')
+  await c.rejectCredentialChanges(env.TENANT_ENCRYPTION_KEY, name)
+  await boundary.verifyRateWindowAndMigrationFailure()
+
+  const request = { operation: 'pincode', pincode: '111111' } as const
+  const concurrent = await Promise.all(Array.from({ length: 36 }, (_, index) => (index % 2 ? a : again).readTms(request)))
+  check(concurrent.filter((result) => result.ok).length === 27, 'same-key concurrent limit')
+  check(concurrent.filter((result) => !result.ok && result.code === 'DEFERRED').length === 9, 'oversubscription deferred')
+  const aEvidence = await a.rateEvidence()
+  check(aEvidence.calls === 27 && aEvidence.total === 27, 'reservation count equals dispatch count')
+  const retry = await b.readTms({ operation: 'pincode', pincode: '222222' })
+  const retried = await b.rateEvidence()
+  check(retry.ok && retried.total === 2 && retried.calls === 2, 'retry consumes capacity')
+  const limited = await b.readTms({ operation: 'pincode', pincode: '333333' })
+  check(!limited.ok && limited.code === 'DEFERRED' && limited.retryAt !== undefined, 'provider cooldown applies')
+  const blocked = await Promise.all([b.readTms(request), b.readTms(request)])
+  check(blocked.every((result) => !result.ok && result.code === 'DEFERRED' && result.retryAt === limited.retryAt),
+    'shared cooldown blocks concurrent reads')
+  const bEvidence = await b.rateEvidence()
+  check(bEvidence.calls === 3 && bEvidence.total === 3 && bEvidence.cooldown === limited.retryAt, 'persisted cooldown and count')
+  return { a: aEvidence.total, b: bEvidence.total, cooldown: bEvidence.cooldown }
+}
+
+async function verifyRateRestart(env: TestEnv) {
+  const { stub: a } = await rateTenant(env, rateA)
+  const { stub: b } = await rateTenant(env, rateB)
+  const request = { operation: 'pincode', pincode: '111111' } as const
+  const first = await a.readTms(request)
+  const second = await b.readTms(request)
+  const aEvidence = await a.rateEvidence()
+  const bEvidence = await b.rateEvidence()
+  check(!first.ok && first.code === 'DEFERRED' && aEvidence.calls === 0 && aEvidence.total === 27, 'rate accounting survives restart')
+  check(!second.ok && second.code === 'DEFERRED' && bEvidence.calls === 0 && bEvidence.total === 3 &&
+    second.retryAt === bEvidence.cooldown, 'cooldown survives restart')
+  return { a: aEvidence.total, b: bEvidence.total, cooldown: bEvidence.cooldown }
 }
 
 export default {
@@ -202,6 +343,8 @@ export default {
     try {
       switch (url.pathname) {
         case '/__runtime/prepare': return Response.json(await prepare(env))
+        case '/__runtime/rate-setup': return Response.json(await verifyRateSetup(env))
+        case '/__runtime/rate-restart': return Response.json(await verifyRateRestart(env))
         case '/__runtime/snapshot': return Response.json(await snapshot(env))
         case '/__runtime/replay-alarm': {
           const identity = await tenantIdentity(env.TENANT_IDENTITY_KEY, credentialA)

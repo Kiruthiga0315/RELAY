@@ -62,3 +62,30 @@ Response:
 ```
 
 The dashboard requires acting on the message, including any TMS write-back, before replying. Use the same consent and authorization rules as web chat. Verify any TMS effect before reporting success. If the outcome cannot be resolved within the request budget, keep the documented response shape and report truthful pending verification while the durable process continues. Dashboard wording does not specify the pending case; confirm evaluator expectations before release. Gate the routes by `EVAL_ENABLED`. Follow the documented inputs without additional evaluator authentication or demo UI login requirements.
+
+
+## Phase 01D contract evidence and validation
+
+The owner-provided one-page TMS PDF was inspected again for this phase. The base URL, Bearer authentication, 30 requests/minute/key, retry guidance and all eleven path and request shapes above match that source. No live GET, POST, provisioning, or webhook request was performed in Phase 01D. This implementation uses historical observations only where the PDF is incomplete, and uses synthetic fixtures for all new tests.
+
+| Endpoint | Phase 01D application handling | Evidence boundary and unknowns |
+| --- | --- | --- |
+| GET `/v1/ndr` | Status, positive integer page, fixed size 50, optional AWB. Require `data` array, nonempty `ndr_id`, AWB, optional string `reason_code`, and positive integer or null `next_page`. | The PDF confirms query semantics and terminal cursor. `data` envelope and identifiers are supported by the earlier audit probe and pilot contract. Total count, other fields, event order and production error schemas are not relied on. |
+| GET `/v1/shipments/{awb}` | Bound and encode AWB. Require nonblank status and a timeline array of objects. Check an echoed AWB if present; validate an optional opt-out boolean; treat optional next-attempt data and timeline entries as opaque internal values. | The PDF names shipment, status and timeline. Prior observations include `NDR`, `REATTEMPT_SCHEDULED` and opt-out. No complete status enum, event schema, or ownership proof is assumed. |
+| GET `/v1/pincodes/{pincode}` | Six ASCII digits. Require both `valid` and `serviceable` booleans and reject contradictory positive serviceability for an invalid PIN. | These flags come from earlier observed responses; HTTP 200 alone is insufficient. |
+| POST `/v1/shipments/{awb}/reattempt` | Prepare date, slot and note only. Real date, today through +3 days in IST, no Sundays; documented slots. | PDF request only. Earlier v2 observed one synthetic scheduling write and a same-key replay; response schema and retention are still unknown. No execution. |
+| POST `/v1/shipments/{awb}/address` | Prepare line1, landmark, city and PIN only. Require each as an application-level input because optionality is unspecified. | PIN syntax provides no serviceability or customer authorization. No execution or response validation. |
+| POST `/v1/shipments/{awb}/payment-mode` | Prepare lowercase `prepaid` only. | Link handling stays with TMS. Response fields and link delivery details remain unspecified. No execution. |
+| POST `/v1/shipments/{awb}/rto` | Prepare a bounded, nonblank reason without an invented enum. | Explicit refusal remains a future authorization policy. Response unknown. No execution. |
+| POST `/v1/shipments/{awb}/opt-out` | Prepare exactly `{}`. | Prior opt-out observation preserved appointment. No fixed response or replay guarantee assumed. No execution. |
+| POST `/v1/sandbox/tenants` | Inventory only. | PDF lists `name`; key envelope and provisioning limits remain unspecified. No calls. |
+| POST `/v1/sandbox/ndr` | Inventory only. | PDF lists `reason_code`, `language`, `customer_name`; enum and response unknown. No calls. |
+| POST `/v1/webhooks` | Inventory only. | PDF lists `url` and `ndr.created`. Delivery and signing details remain unknown. No calls. |
+
+Page scans use numeric cursor identity for loop detection and return `complete: false` on a cycle, later-page error, rate deferral, or page budget exhaustion. Repeated NDR IDs keep the first seen data even if later data differs. Future polling needs durable upsert/deduplication and continuation state across invocations.
+
+Each GET is capped at 1 MiB of decoded JSON bytes, at most three attempts, a two-second attempt timer and a six-second operation deadline. Caller cancellation reaches fetch and the response reader. Temporary network failures, timeouts, 429 and 5xx may retry, with exponential delay and bounded jitter. Redirects, auth errors, definitive client errors, malformed JSON and invalid response shapes do not retry. The typed result carries a safe operation, code, dispatch stage and optional HTTP status/retry time. Provider text, URL identifiers and authorization values are excluded.
+
+Valid Retry-After delta-seconds or canonical HTTP dates are respected. A past date does not impose a future hold. A missing or invalid 429 header defers for 60 seconds. A valid delay beyond the operation budget is returned as deferred and persists for subsequent same-key callers; extremely large deltas use the largest safely representable timestamp.
+
+Prepared writes carry kind, AWB, POST, allowlisted relative path, content type and exact serialized bytes. There is no POST transport method. Synthetic outcome classification distinguishes not dispatched, deferred, supported provider rejections, responses awaiting independent verification, and uncertain outcomes such as timeout or 5xx. Future authorized replay must use the journal's persisted body and key without reconstruction. Provider retention duration is unknown.

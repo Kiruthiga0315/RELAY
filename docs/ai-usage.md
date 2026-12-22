@@ -19,3 +19,9 @@ Verification covered aggregate reproduction from private files, five synthetic i
 OpenAI Codex reviewed the v2 specification, Phase 01A/01B baseline and Cloudflare documentation. After explicit owner approval it created local baseline commit `d7f9327`. It implemented the Worker binding and schema, credential derivation and encrypted persistence, shipment-level consent, atomic case updates, synthetic jobs and alarms, and a separate Wrangler runtime test harness. It updated the README, architecture, security, safety and verification records. No dependencies changed.
 
 Codex verified strict type-checking, lint, the 13 existing tests, Vite build, actual local Worker execution, SQLite isolation, clean-restart persistence, scheduled alarm effects, duplicate and interrupted-job recovery, and targeted credential-marker scans. No live TMS or production infrastructure was used. Owner review of Phase 01C changes is pending; only the Phase 01A/01B baseline was approved for commit.
+
+## 2026-12-23 · Phase 01D
+
+OpenAI Codex rechecked the v2 specification, official TMS PDF, and client materials. After owner approval it committed the exact Phase 01C checkpoint as `82a28c7`. It added the GET-only TMS client, validated contracts and prepared writes, resilient transport, durable rate accounting and cooldown, schema v2 migration, synthetic Vitest tests and local Wrangler migration and restart coverage. It updated architecture, setup, API evidence, safety, security and verification documentation. No dependencies changed.
+
+Verification covered 56 Vitest tests, strict TypeScript, lint, Vite build and four Wrangler loopback sessions with injected synthetic responses. It exercised migration preservation, forced migration rollback, real rate-state restart, and the virtual rolling-minute boundary. No external credential validation occurred and live TMS compatibility remains unevaluated. Owner review of Phase 01D is pending.

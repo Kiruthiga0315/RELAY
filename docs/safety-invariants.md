@@ -23,3 +23,8 @@ Each row specifies a future release gate. All current verification statuses are 
 | S17 | Webhook is untrusted at ingress | Forged or replayed event starts outreach | Verify via tenant-scoped TMS read, dedupe and reconcile by polling | Spoofed, duplicate and dropped events plus polling recovery | Day 02 |
 | S18 | Development activity uses synthetic or explicitly sanctioned sandbox inputs | Test runner contacts real customer | Keep real channels disabled and exclude real recipient material | Validate sandbox fixture routing and channel deny rules | Day 01C onward |
 | S19 | Every benchmark or external result requires actual evidence before publication | Scheduled action is reported as delivered or a mock call as real | Publish measured counts with denominators and accurate labels | Review reports against actual run artifacts and TMS outcome evidence | Day 04–05 |
+
+
+## Phase 01D prerequisite evidence
+
+Synthetic Worker verification now covers the fixed GET origin, encrypted credential context, rolling rate reservation, persisted cooldown, and the absence of a mutation execution route. A simulated write timeout and HTTP 5xx classify as uncertain; a successful-looking HTTP response remains unverified (S07 and S10 prerequisites). No stable command identity, real dispatch, write deduplication, reconciliation, customer authorization or outreach enforcement was exercised (S01–S12 and S14–S18 remain applicable to later runtime work).

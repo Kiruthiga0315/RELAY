@@ -49,3 +49,12 @@ Live TMS, AI, deployment, and customer and operator workflows remain future work
 Keep the official pilot pack, raw customer data, and credentials outside the repository. Use synthetic data in tests. The owner-supplied execution specification is a local reference and is ignored at its original path. The blank [.env.example](.env.example) lists server-side names. Tenant identity and encryption require separate 32-byte keys encoded as 64 hex characters when tenant routing is used. Keep values in ignored local Worker configuration or managed Worker secrets. The runtime suite generates its own temporary synthetic settings.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the technical baseline and [docs/verification.md](docs/verification.md) for the checks performed.
+
+
+## Phase 01D server-only TMS reads
+
+The tenant coordinator provides typed NDR page and bounded scan, shipment, and PIN lookups to trusted Worker code. There is no public TMS route. The internal client requires a tenant-bound encrypted credential and targets only the documented HTTPS sandbox origin. Phase 01D used synthetic responses exclusively.
+
+The coordinator shares a durable rolling 60-second request budget across calls for the same key. The default is 27 reservations per minute. Set the server-only `TMS_REQUESTS_PER_MINUTE` to an integer from 1 to 30 when a different cap is required. Capacity or provider cooldown can defer an operation with a safe retry timestamp. Read attempts are capped at three with a two-second per-attempt and six-second overall budget. Mutation builders produce serialized requests but do not dispatch them.
+
+Run `npm run build` before `npm run test:runtime`. The runtime harness materializes the prior v1 Worker from local checkpoint `82a28c7`, creates synthetic v1 state and upgrades that state in place. A checkout must include that checkpoint for the migration test. See [TMS contracts](docs/tms-contract.md) and [verification](docs/verification.md#phase-01d-verification).

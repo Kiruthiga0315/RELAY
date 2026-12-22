@@ -128,3 +128,50 @@ The first fixture session persisted two isolated tenants, identical case IDs, a 
 | P01–P05 | PASS | Default config returned 404 for fixture path; unauthorized fixture access rejected; scoped Git and asset scans; only synthetic fixture values; no TMS or outreach. |
 
 Abrupt process termination, eviction, production secret rotation, workflow authorization, external credential and shipment ownership validation, real customer contact, live TMS, cloud deployment and cross-shipment customer identity were not evaluated. The interrupted job check deliberately seeded a leased row before a clean process restart. It is not evidence of recovering an external side effect.
+
+# Phase 01D verification
+
+Verified on 23 December 2026 IST in `/Users/kiruthiga/RELAY` with macOS arm64, Node 24.13.0, npm 11.6.2 and Wrangler 4.177.0. Preflight found `main` at `d7f93271fbe76b1b833188b5fd4fc7e550e8266c`, the expected 13 modified and seven untracked Phase 01C files, and no remote. The 13 existing Vitest cases, build and actual Wrangler baseline passed. The owner approved the exact 20-file Phase 01C checkpoint. It was committed locally as `82a28c7e366ecefcfdb90d4d1c9c06404729362a`. Phase 01D changes remain unstaged.
+
+The v2 specification and project references were reviewed. The Dellivery API PDF and relevant client brief and kickoff sections were checked locally. The PDF confirmed the origin, Bearer auth, 30/min/key, Retry-After, supported requests and IST date constraints. [Contract evidence](tms-contract.md#phase-01d-contract-evidence-and-validation) separates documented fields, historical evidence, application policy and unknown schemas. No live key validation or live TMS read, write, provisioning or webhook request was performed. No mock result is reported as live evidence.
+
+## Commands
+
+| Command or check | Exit | Observed result |
+| --- | --- | --- |
+| `npm run typecheck` | 0 | Strict browser, Worker, tooling and test configurations passed. |
+| `npm run lint` | 0 | Zero warnings and errors. |
+| `npm test` | 0 | 56 tests across three files: 13 existing and 43 new TMS tests. |
+| `npm run build` | 0 | Production frontend built; asset names unchanged. |
+| `npm run test:runtime` with approved loopback permissions | 0 | Four Wrangler 4.177.0 sessions started and shut down. Static site and health remained available. Unknown API, test and TMS proxy paths returned 404 in the normal Worker. |
+| `git diff --check`, `git diff --cached --check`, `git check-ignore` and scoped static/privacy inspection | 0 for the overall check | No staged Phase 01D changes or dependency changes. Specification digest matched preflight; test secrets, runtime state and private data patterns were checked. |
+| Live read-only or mutation checks | Not run | NOT EVALUATED. No real TMS requests. |
+
+## Rate and migration evidence
+
+The runtime harness materialized the exact v1 fixture and Worker from the approved checkpoint, seeded two tenants and 13 jobs, then restarted their same Worker storage with application schema v2 and the original Wrangler class migration. It verified tenant separation, credential-authenticated reads, schema version, cases, event counts, appointments, suppression, pending jobs and alarm state. Native alarms produced ten new effects, skipped cancelled and exhausted work, and preserved the unique prior effect. A forced DDL collision rolled back the attempted migration and preserved the existing version and reservations.
+
+Fresh v2 fixtures exercised the server-only TMS client against injected synthetic fetch. On one key, **27 of 36** simultaneous reads were admitted and **nine** deferred; 27 calls matched 27 stored reservations. Another key remained independent: a synthetic 503 plus successful retry consumed two reservations, then a 429 consumed a third and established a 120-second shared cooldown. Concurrent requests during cooldown did not dispatch. A subsequent Wrangler restart preserved both reservation totals and that exact cooldown. SQLite with a deliberately injected deterministic clock accepted 30 reservations at one instant, declined the next at the 60-second boundary, then purged the expired rows and accepted one after 60,001 ms. This simulated boundary timing is distinct from the process restart.
+
+Negative controls covered admission before dispatch, reservation of every attempt, pagination cycles, tampered or wrong-context encrypted keys, malformed PIN flags, DDL rollback and the absence of a mutation execution path. The pure mutation classifier treated synthetic loss and HTTP 5xx as uncertain without sending POST. The checks do not establish external provider idempotency or response compatibility.
+
+## Scenario evidence
+
+| Scenarios | Status | Evidence |
+| --- | --- | --- |
+| T01–T05 | PASS | Official origin accepted; unsafe origins rejected; URL encoding, Bearer header, and error/URL privacy asserted. |
+| T06–T10 | PASS | Valid JSON and additive fields accepted; malformed/missing fields and remote redirects rejected; declared and streamed body size bounded. |
+| T11–T13 | PASS | Attempt timeout, shorter operation deadline and caller AbortSignal propagation tested. |
+| P01–P06 | PASS | Empty, single, exact-size and short pages followed; dedupe by NDR ID kept distinct same-AWB events. |
+| P07–P12 | PASS | Repeated cursor, longer cycle and malformed continuation rejected; later-page failure and budget exhaustion returned incomplete results; AWB filter safely encoded. |
+| R01–R06 | PASS | Pre-dispatch and retry admission asserted; concurrent same-key cap, virtual rolling-minute boundary, and different-key isolation verified. |
+| R07–R12 | PASS | Capacity and cooldown survived runtime restart; expired records pruned with a virtual clock; safe retry times, invalid limits, and concurrent shared cooldown tested. |
+| B01–B06 | PASS | Retry recovery, non-retryable auth/client errors, both Retry-After formats and invalid-header fallback tested. |
+| B07–B11 | PASS | Very large delay defers, jitter and attempts bounded, and pure classification treats simulated mutation timeout and 5xx as uncertain. No mutation dispatcher exists. |
+| V01–V08 | PASS | Valid slot/date, nonexistent/past/future/Sunday dates, invalid slot, IST midnight, month/year transitions tested. |
+| V09–V14 | PASS | ASCII PIN, missing or contradictory flags, prepaid-only, empty opt-out, free-text RTO and strict address fields tested. |
+| S01–S04 | PASS | Fresh and upgraded databases, rollback, suppression, appointment and job state verified. |
+| S05–S08 | PASS | Missing, tampered and wrong-context credentials rejected before dispatch. No public proxy. |
+| S09–S12 | PASS | No public mutation execution, no real TMS traffic, scoped marker scans passed, and Phase 01C runtime checks preserved. |
+
+All Wrangler testing was local with a controlled temporary persistence directory. Synthetic responses came from the dedicated fixture's injected fetch. Scoped marker checks covered public HTTP responses, temp SQLite state and logs, built browser assets, Git eligibility, and absence of representative secret files. No paid infrastructure, customer outreach, publication or deployment occurred.

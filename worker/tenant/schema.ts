@@ -5,19 +5,18 @@ export const workflows = [
 ] as const
 
 export type Workflow = typeof workflows[number]
-export const schemaVersion = 1
+export const schemaVersion = 2
 
 export function initializeSchema(storage: DurableObjectStorage) {
   storage.transactionSync(() => {
     const sql = storage.sql
     sql.exec('CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)')
     const current = sql.exec<{ version: number }>('SELECT version FROM schema_version WHERE id = 1').toArray()[0]
-    if (current) {
-      if (current.version !== schemaVersion) throw new Error('Unsupported tenant schema version')
-      return
-    }
+    if (current?.version === schemaVersion) return
+    if (current && current.version !== 1) throw new Error('Unsupported tenant schema version')
 
-    sql.exec(`
+    if (!current) {
+      sql.exec(`
       CREATE TABLE tenant (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         identity TEXT NOT NULL UNIQUE,
@@ -59,6 +58,19 @@ export function initializeSchema(storage: DurableObjectStorage) {
         created_at INTEGER NOT NULL
       );
     `)
-    sql.exec('INSERT INTO schema_version (id, version) VALUES (1, ?)', schemaVersion)
+      sql.exec('INSERT INTO schema_version (id, version) VALUES (1, 1)')
+    }
+    sql.exec(`
+      CREATE TABLE tms_attempts (
+        id INTEGER PRIMARY KEY,
+        reserved_at INTEGER NOT NULL
+      );
+      CREATE INDEX tms_attempts_by_time ON tms_attempts(reserved_at, id);
+      CREATE TABLE tms_cooldown (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        until_ms INTEGER NOT NULL
+      );
+    `)
+    sql.exec('UPDATE schema_version SET version = ? WHERE id = 1', schemaVersion)
   })
 }
