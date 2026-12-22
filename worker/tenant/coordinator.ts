@@ -1,4 +1,4 @@
-import { CommandJournal } from '../commands/journal.js'
+import { CommandJournal, type SandboxMutationScope } from '../commands/journal.js'
 import { canTransition } from '../commands/policy.js'
 import type { MutationInput, ReadResponses } from '../tms/contracts'
 import { DurableObject } from 'cloudflare:workers'
@@ -44,16 +44,20 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   #sendTmsRequest: typeof fetch
   #journal: CommandJournal
   #syntheticMutation: boolean
+  #sandbox?: SandboxMutationScope
 
-  constructor(ctx: DurableObjectState, env: TenantSettings, sendTmsRequest: typeof fetch = fetch, syntheticMutation?: typeof fetch) {
+  constructor(ctx: DurableObjectState, env: TenantSettings, sendTmsRequest: typeof fetch = fetch,
+    syntheticMutation?: typeof fetch, sandbox?: SandboxMutationScope) {
     super(ctx, env)
+    if (syntheticMutation && sandbox) throw new Error('Conflicting command transport modes')
     this.#sendTmsRequest = sendTmsRequest
     initializeSchema(ctx.storage)
     this.#syntheticMutation = syntheticMutation !== undefined
+    this.#sandbox = sandbox
     this.#journal = new CommandJournal({
       storage: ctx.storage, tenant: () => ctx.id.name ??
         this.#sql.exec<{ identity: string }>('SELECT identity FROM tenant WHERE id=1').toArray()[0]?.identity,
-      secret: env.TENANT_ENCRYPTION_KEY, syntheticMutation,
+      secret: env.TENANT_ENCRYPTION_KEY, syntheticMutation, sandbox,
       shipment: async (awb) => {
         const access = await this.#tenantTmsClient('shipment')
         return access.ok ? access.client.getShipment(awb) : access
@@ -67,7 +71,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
       schedule: (work) => ctx.blockConcurrencyWhile(async () => {
         const due = Date.now() + batchPauseMs
         const alarm = await ctx.storage.getAlarm()
-        if (this.#syntheticMutation && (alarm === null || alarm > due)) await ctx.storage.setAlarm(due)
+        if ((this.#syntheticMutation || this.#sandbox) && (alarm === null || alarm > due)) await ctx.storage.setAlarm(due)
         return work()
       }),
     })
@@ -225,6 +229,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   takeOver(id: string, version: number) { return this.#journal.takeover(id, version) }
   commandStatus(id: string) { return this.#journal.status(id) }
   authorizeReplay(id: string) { return this.#journal.replay(id) }
+  replayApprovedSandboxCommand(id: string) { return this.#journal.sandboxReplay(id) }
 
   getJob(id: string) {
     this.requireTenant()
@@ -271,12 +276,12 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         UNION ALL SELECT MIN(lease_until) FROM jobs WHERE status = 'running'
       )
     `).one()
-    const command = this.#syntheticMutation ? this.#sql.exec<{ due: number | null }>(`
+    const command = this.#syntheticMutation || this.#sandbox ? this.#sql.exec<{ due: number | null }>(`
       SELECT MIN(due) AS due FROM (
-        SELECT MIN(next_at) AS due FROM mutation_commands
-        UNION ALL SELECT MIN(next_at) FROM optout_intents
+        SELECT MIN(next_at) AS due FROM mutation_commands WHERE (? IS NULL OR (awb=? AND kind='reattempt'))
+        UNION ALL SELECT MIN(next_at) FROM optout_intents WHERE ?
       )
-    `).one().due : null
+    `, this.#sandbox?.request.awb ?? null, this.#sandbox?.request.awb ?? null, Number(this.#syntheticMutation)).one().due : null
     const next = wake_at === null ? command : command === null ? wake_at : Math.min(wake_at, command)
     if (next === null) await this.ctx.storage.deleteAlarm()
     else await this.ctx.storage.setAlarm(Math.max(next, Date.now() + batchPauseMs))

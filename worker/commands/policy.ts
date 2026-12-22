@@ -48,7 +48,7 @@ export function eligible(request: PreparedMutation, shipment: ReadResponses['shi
   if (request.kind === 'optOut') return true
   if (shipment.status !== 'NDR' || shipment.opted_out !== false) return false
   if (request.kind === 'paymentMode') return shipment.payment_mode === 'cod'
-  if (request.kind === 'reattempt') return allowedDate(JSON.parse(request.body).date, now)
+  if (request.kind === 'reattempt') return shipment.next_attempt === null && allowedDate(JSON.parse(request.body).date, now)
   return true
 }
 

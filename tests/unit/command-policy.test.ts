@@ -28,11 +28,11 @@ describe('authorization and evidence predicates', () => {
   })
 
   it('requires authenticated shipment match and known eligibility including date at dispatch', () => {
-    expect(eligible(reattempt, base, now)).toBe(true)
+    expect(eligible(reattempt, { ...base, next_attempt: null }, now)).toBe(true)
     expect(eligible(reattempt, { ...base, awb: undefined }, now)).toBe(false)
     expect(eligible(reattempt, { ...base, status: 'UNKNOWN' }, now)).toBe(false)
     expect(eligible(reattempt, { ...base, opted_out: true }, now)).toBe(false)
-    expect(eligible(reattempt, base, Date.parse('2026-12-25T00:00:00Z'))).toBe(false)
+    expect(eligible(reattempt, { ...base, next_attempt: null }, Date.parse('2026-12-25T00:00:00Z'))).toBe(false)
   })
 
   it.each([

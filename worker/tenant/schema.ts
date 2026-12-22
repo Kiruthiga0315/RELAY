@@ -1,7 +1,7 @@
 import { workflows } from '../commands/policy'
 export type { Workflow } from '../commands/policy'
 
-export const schemaVersion = 3
+export const schemaVersion = 4
 
 export function initializeSchema(storage: DurableObjectStorage) {
   storage.transactionSync(() => {
@@ -9,7 +9,9 @@ export function initializeSchema(storage: DurableObjectStorage) {
     sql.exec('CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)')
     const current = sql.exec<{ version: number }>('SELECT version FROM schema_version WHERE id = 1').toArray()[0]
     if (current?.version === schemaVersion) return
-    if (current && current.version !== 1 && current.version !== 2) throw new Error('Unsupported tenant schema version')
+    if (current && current.version !== 1 && current.version !== 2 && current.version !== 3) {
+      throw new Error('Unsupported tenant schema version')
+    }
 
     if (!current) {
       sql.exec(`
@@ -67,7 +69,7 @@ export function initializeSchema(storage: DurableObjectStorage) {
         until_ms INTEGER NOT NULL
       );
     `)
-    sql.exec(`
+    if (!current || current.version < 3) sql.exec(`
       CREATE TABLE tms_quarantine (awb TEXT PRIMARY KEY NOT NULL);
       CREATE TABLE tms_ndr_identity (id TEXT PRIMARY KEY NOT NULL, awb TEXT NOT NULL, reason TEXT);
       CREATE TABLE optout_intents (
@@ -113,6 +115,14 @@ export function initializeSchema(storage: DurableObjectStorage) {
       CREATE UNIQUE INDEX ordinary_shipment_command ON mutation_commands(awb)
         WHERE kind <> 'optOut' AND status NOT IN ('VERIFIED','CANCELLED_BEFORE_DISPATCH');
       CREATE INDEX due_mutation_command ON mutation_commands(next_at) WHERE next_at IS NOT NULL;
+    `)
+    sql.exec(`
+      ALTER TABLE mutation_commands ADD COLUMN workflow_version INTEGER;
+      UPDATE mutation_commands SET workflow_version=(
+        SELECT CASE WHEN s.contact='SUPPRESSED' AND c.version=mutation_commands.authorized_version+1 THEN c.version
+                    ELSE mutation_commands.authorized_version END
+        FROM conversations c JOIN shipments s ON s.awb=c.awb WHERE c.id=mutation_commands.conversation_id
+      );
     `)
     sql.exec('UPDATE schema_version SET version = ? WHERE id = 1', schemaVersion)
   })

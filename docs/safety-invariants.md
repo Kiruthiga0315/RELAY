@@ -32,3 +32,7 @@ Synthetic Worker verification now covers the fixed GET origin, encrypted credent
 ## Phase 01E synthetic evidence
 
 Phase 01E implements structured suppression and takeover, exact scoped confirmation, durable command identity, strict same-key replay, and independent reconciliation. Wrangler tests use synthetic TMS transport and persistence. They do not exercise multilingual STOP recognition, real outreach, independently documented live write semantics, provider-key retention, or external exactly-once execution.
+
+## Phase 01F verification
+
+Reattempt requires an explicitly empty provider appointment at proposal and dispatch. Quota deferrals can postpone verification within a fixed durable deadline. STOP and takeover retain read-only reconciliation for sent attempts and fence authorization for later writes. The normal Worker does not enable live writes. The local sandbox probe used two separate owner grants, one reattempt and one same-key experiment. It observed the intended appointment without a provider-attributable receipt. [Live and synthetic evidence](phase-01f-review.md)

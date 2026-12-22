@@ -60,3 +60,7 @@ Durable rate reservations and provider cooldown are shared per key. Process rest
 ## Phase 01E authorization boundary
 
 The normal Worker has no mutation transport or public command route. The test entry alone constructs a coordinator with the synthetic POST implementation. AES-GCM uses purpose- and identity-bound authenticated data for proposal, command and baseline envelopes. Raw TMS credentials are obtained inside the tenant coordinator and are never journaled. Plaintext audit metadata consists of fixed event categories and local conversation references. IDs shared in synthetic verification are hashes or opaque identifiers. No raw customer data is required to reproduce tests.
+
+## Phase 01F sandbox boundary
+
+The local test Worker is a separate entry point. Its loopback runner requires an ephemeral session token and an explicit private grant for the dedicated credential, AWB, operation and exact payload. The normal Worker does not load that entry point. The fixed-origin local bridge forwards only approved requests, rejects redirects, validates original replay fingerprints and checks the private forwarding deadline. The internal deadline header is stripped before TMS egress. Credential and command storage use the existing encrypted envelopes; evidence records sanitized fields and request counts. [Probe and scoped privacy evidence](phase-01f-review.md)

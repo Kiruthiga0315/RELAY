@@ -35,3 +35,7 @@ Verification used synthetic data and a test-only provider. It exercised scoped a
 ### Phase 01E skill-assisted supplement
 
 Codex applied the requested skills during a post-implementation review. It obtained a fresh-context read-only Codex review and a targeted re-review, reproduced defects before fixing them, and reran local verification. The owner chose Codex-only review. The [review report](phase-01e-review.md#skill-usage-evidence) records verified source paths, concrete results, intentional skips, instruction conflicts and remaining limits. No external reviewer, downloaded skill script, coverage dependency or paid service was used.
+
+## Phase 01F sandbox verification
+
+Codex inspected the official local contract and used the requested engineering skills for focused regressions, workflow version fencing, bounded quota deferral and the local sandbox capability. Fresh-context Codex review identified replay-marker and bridge cancellation issues that were corrected before replay. The owner approved provisioning, the locally audited checkpoint, the exact reattempt and the separate replay. The recorded result distinguishes intended provider state from command attribution. [Skill paths, contributions and evidence](phase-01f-review.md#skill-usage-and-owner-review)

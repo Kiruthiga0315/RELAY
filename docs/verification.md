@@ -235,3 +235,18 @@ The [skill-assisted owner report](phase-01e-review.md) preserves E01–E40 and r
 | Live provider, frontend changes, release and Phase 01F | NOT EVALUATED | Outside the supplemental scope. |
 
 Fresh-context Codex findings were independently checked against the working tree. The owner selected Codex-only review. Public Cloudflare references were read for SQLite transaction and alarm semantics.
+
+## Phase 01F verification
+
+The Phase 01E baseline produced 81 passing Vitest cases across four files. Typecheck, lint and build exited 0. The first synthetic Wrangler run exited 1 because the default sandbox blocked the loopback listener. The authorized loopback-only rerun of `npm run test:runtime` exited 0 and reproduced all six sessions. The Phase 01F runtime regression initially failed on the stale workflow projection version. The focused appointment test also failed before the guard change. The [Phase 01F review](phase-01f-review.md) records the exact live HTTP outcomes, replay comparison, acceptance matrices, and limits. Branch coverage remains **NOT EVALUATED**.
+
+| Final command | Exit | Result |
+| --- | --- | --- |
+| `npm run typecheck` | 0 | Application, Worker and tooling TypeScript configurations passed. |
+| `npm run lint` | 0 | ESLint passed with no warnings. |
+| `npm test` | 0 | 84 tests passed across five files. |
+| `npm run build` | 0 | Typecheck and Vite production build passed. |
+| `npm run test:runtime` | 0 | Six Wrangler sessions plus the synthetic sandbox probe. Verified v1 through v4 migration paths, restart and SIGKILL recovery, workflow and rate-deferral behavior, immutable replay and duplicate refusal. |
+| `git diff --check` | 0 | No whitespace errors. |
+
+Scoped checks compared the actual live credential and application keys against Git-visible files, the tracked diff, browser assets, captured reports and the local durable state files. The full AWB was absent from the repository documentation and sanitized reports. The authoritative v2 digest matched its starting value. The source and tests use the existing installed dependency tree.

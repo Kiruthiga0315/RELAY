@@ -34,3 +34,7 @@ The dashboard checklist shows 100 core points: discovery 10, TMS 15, conversatio
 ## Phase 01E trace update
 
 M2 and M4 now have a local durable journal, exact synthetic mutation dispatch, and authenticated read-back predicates. M3 and M6 have a structured confirmation and shipment suppression boundary before any conversational interpreter is integrated. Live TMS authorization, replay and receipt shape remain verification work for Phase 01F. See the [command lifecycle](command-lifecycle.md).
+
+## Phase 01F integration gate
+
+The controlled sandbox run verified a dedicated authenticated read, a persisted and explicitly authorized reattempt, independent appointment observation, and a separately approved same-key replay with no additional observable effect. The live and phase acceptance matrices define exactly what the probe established. Attribution, other mutations, branch coverage, deployment and later phases remain outside this evidence. [L01–L20 and G01–G30](phase-01f-review.md#acceptance-matrices)

@@ -62,3 +62,7 @@ Run `npm run build` before `npm run test:runtime`. The runtime harness materiali
 ## Phase 01E synthetic command verification
 
 Run `npm run build` followed by `npm run test:runtime` in a full-history checkout containing the Phase 01C and 01D checkpoint ancestors. The Wrangler harness exercises the deterministic authorization, SQLite journal, STOP and takeover, and independent reconciliation against an injected synthetic provider. The default Worker does not dispatch mutations. See [command lifecycle and migration fixtures](docs/command-lifecycle.md).
+
+### Phase 01F sandbox verification
+
+The controlled local probe exercised real TMS authentication, one authorized reattempt, independent appointment read-back and one separately approved same-key replay. The appointment and timeline remained unchanged after replay. RELAY recorded the intended appointment as observed because TMS returned no attributable receipt. [Phase 01F evidence and limits](docs/phase-01f-review.md)

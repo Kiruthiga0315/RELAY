@@ -57,3 +57,9 @@ Attribution additionally requires a recognized keyed receipt with an ID absent f
 ## Migration fixtures
 
 The local harness reconstructs v1 and v2 Worker fixtures from the exact approved Git commits `82a28c7e366ecefcfdb90d4d1c9c06404729362a` and `89144f7b3f20847d8dd8c65a7dd401481d31e508`. It opens the same test storage under each version before testing v3. Use a full-history checkout containing those ancestors, or fetch/import those commits from an owner-approved Git bundle. A shallow or source-only copy without those ancestors cannot reproduce the historical migration test. No private data is needed.
+
+## Phase 01F workflow projection and sandbox replay
+
+Schema v4 tracks a durable workflow projection version separately from the immutable command authorization version. An actual projection advances the conversation version and its command cursor in the same transaction. STOP transfers that cursor only from its current owner. Takeover fences further workflow projection and leaves prior dispatches reconcilable. Pure quota deferral keeps the same verification budget. The seven-minute deadline from command admission bounds recovery.
+
+The normal Worker has no live mutation capability. The separately configured local probe permits one journal-admitted reattempt. Its approved replay requires a fresh matching shipment read, the selected original command, and exact request and key. A replay claim is durable and the local bridge independently consumes its one-send grant. The original command remains `OBSERVED` if the provider only supplies matching state. [Phase 01F evidence](phase-01f-review.md)

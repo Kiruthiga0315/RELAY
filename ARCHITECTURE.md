@@ -123,3 +123,7 @@ See [security policy](docs/security.md), [safety invariants](docs/safety-invaria
 ## Phase 01E implementation
 
 The existing Durable Object also coordinates typed proposals, scoped confirmation, shipment-level mutation exclusivity and a fenced command journal. SQLite schema v3 adds encrypted proposals and commands, durable opt-out intents and NDR conflict quarantine. The same alarm coordinates synthetic jobs and scheduled command recovery. The normal Worker has no live mutation transport. See the [command lifecycle](docs/command-lifecycle.md) for transitions, attribution and migration details.
+
+## Phase 01F local integration
+
+The normal Worker configuration carries no live mutation grant. A separate loopback harness uses the actual tenant coordinator and shared journal with a narrowly scoped transport. The local bridge pins the official origin and prevents a duplicate send for each owner-approved probe. The journal’s v4 workflow cursor fences projection independently of immutable authorization, and recovery remains bounded during quota deferral. [Phase 01F integration evidence](docs/phase-01f-review.md)

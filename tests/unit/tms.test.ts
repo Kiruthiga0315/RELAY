@@ -197,6 +197,16 @@ describe('bounded retries', () => {
     expect(retryAfter('Wed, 17 Dec 2025 09:00:00 GMT', now())).toBe(now())
   })
 
+  it('retains an attempted upstream failure when a later reservation is deferred', async () => {
+    const { client, fetch, now, reserve } = fixture(async () => new Response(null, { status: 503 }))
+    const retryAt = now() + 60_000
+    reserve.mockReturnValueOnce({ allowed: true }).mockReturnValueOnce({ allowed: false, retryAt })
+    expect(await client.getShipment('AWB')).toMatchObject({
+      code: 'TRANSIENT_NETWORK_FAILURE', dispatch: 'response_received', status: 503, retryAt,
+    })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
   it('enforces attempt timeouts, overall deadlines, and propagates cancellation', async () => {
     vi.useFakeTimers()
     const pending = fixture(async () => new Promise(() => {}))

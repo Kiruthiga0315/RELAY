@@ -93,3 +93,9 @@ Prepared writes carry kind, AWB, POST, allowlisted relative path, content type a
 ## Phase 01E synthetic-only dispatch and reconciliation
 
 An admitted encrypted request is the sole source for the internal synthetic POST. After dispatch all non-2xx responses, including 4xx, are uncertain absent stronger provider evidence. A 2xx marks the response unverified and the body is discarded. Independent GET predicates and keyed receipt shape are recorded in the [command lifecycle](command-lifecycle.md). Synthetic address, prepaid, RTO and receipt shapes are not live contract claims. No live read, mutation or replay took place.
+
+## Phase 01F observed sandbox contract
+
+The dedicated shipment returned an exact string AWB, status `NDR`, uppercase `COD`, boolean `opted_out: false`, explicit `next_attempt: null`, and a timeline entry with `event` and `at` strings. After the authorized reattempt the GET returned status `REATTEMPT_SCHEDULED` and the exact date and slot in `next_attempt`. No timeline ID or key field was available. The journal recorded `OBSERVED` and preserved the attribution limit.
+
+The replay experiment used the original command and key. The independently read appointment, status, opt-out and two timeline entries remained equal. Provider key retention, replacement semantics and payment, address, RTO and opt-out writes remain outside this live evidence. The NDR filter returned the dedicated shipment and a terminal null cursor. The first two unfiltered pages returned 50 entries each and advanced from cursor 2 to cursor 3. [Full field comparison and trace](phase-01f-review.md)

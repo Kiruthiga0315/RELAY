@@ -1,5 +1,5 @@
 import { readRequest, readUrl, tmsOrigin, type ReadRequest } from './contracts'
-import { failure, type ReadOperation, type TmsResult } from './errors'
+import { failure, type ReadOperation, type TmsFailure, type TmsResult } from './errors'
 
 const bodyLimit = 1024 * 1024
 const fallbackCooldownMs = 60_000
@@ -159,6 +159,8 @@ export function createReadTransport(dependencies: TransportDependencies) {
     const until = deadline(options)
     if (!Number.isFinite(until)) return failure(operation, 'INVALID_REQUEST')
 
+    // A subsequent cooldown can postpone another retry but cannot erase an attempted failure.
+    let attemptedFailure: TmsFailure | undefined
     for (let index = 0; index < maxAttempts; index++) {
       if (options.signal?.aborted) return failure(operation, 'ABORTED')
       if (now() >= until) return failure(operation, 'TIMEOUT')
@@ -171,18 +173,23 @@ export function createReadTransport(dependencies: TransportDependencies) {
       if (options.signal?.aborted) return failure(operation, 'ABORTED')
       if (now() >= until) return failure(operation, 'TIMEOUT')
       if (!reservation.allowed) {
+        if (attemptedFailure) return { ...attemptedFailure, retryAt: reservation.retryAt }
         return failure(operation, 'DEFERRED', { retryAt: reservation.retryAt, retryable: true })
       }
       const result = await attempt(operation, url, until, options.signal)
       if (result.ok || !result.retryable) return result
+      if (result.code !== 'RATE_LIMITED') attemptedFailure = result
       const backoff = 100 * 2 ** index + Math.floor(100 * Math.max(0, Math.min(1, random())))
       const retryAt = Math.max(result.retryAt ?? 0, now() + backoff)
       if (result.retryAt !== undefined && retryAt >= until) {
+        if (attemptedFailure) return { ...attemptedFailure, retryAt: result.retryAt }
         return failure(operation, 'DEFERRED', {
           dispatch: result.dispatch, status: result.status, retryAt: result.retryAt, retryable: true,
         })
       }
-      if (index === maxAttempts - 1 || retryAt >= until) return result
+      if (index === maxAttempts - 1 || retryAt >= until) return attemptedFailure && result.code === 'RATE_LIMITED'
+        ? { ...attemptedFailure, ...(result.retryAt === undefined ? {} : { retryAt: result.retryAt }) }
+        : result
       const remaining = new AbortController()
       const active = options.signal ? AbortSignal.any([options.signal, remaining.signal]) : remaining.signal
       const timer = setTimeout(() => remaining.abort(), until - now())

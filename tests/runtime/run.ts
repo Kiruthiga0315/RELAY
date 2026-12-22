@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { verifySandboxProbe } from './sandbox-test.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const root = await mkdtemp(join(tmpdir(), 'relay-runtime-'))
@@ -267,12 +268,12 @@ try {
     const after = await request<RateEvidence>(rateRestart.url, '/__runtime/rate-restart')
     assert.deepEqual(after, rateBefore)
     const migrated = await request<Snapshot>(rateRestart.url, '/__runtime/snapshot')
-    assert.equal(migrated.inspection.version, 3)
+    assert.equal(migrated.inspection.version, 4)
     assert.deepEqual(migrated.state, before.state)
     assert.deepEqual(migrated.followUp, before.followUp)
     assert.equal(migrated.inspection.jobs.length, 13)
     assert.equal(migrated.inspection.effects, 11)
-    console.log('Populated v2 to v3 migration preserved credentials, rate state, cooldown, suppression, appointment and job effects.')
+    console.log('Populated v2 to v4 migration preserved credentials, rate state, cooldown, suppression, appointment and job effects.')
     assert.deepEqual(await request(rateRestart.url, '/__runtime/commands-policy'), { ok: true })
     console.log('Additional policy checks: PIN freshness and binding, prepaid, STOP before dispatch, cooldown wake, tamper rejection, NDR quarantine and stale completion fencing.')
     command = await request<CommandBefore>(rateRestart.url, '/__runtime/commands')
@@ -313,6 +314,9 @@ try {
   } finally {
     await crashRestart.stop()
   }
+
+  await verifySandboxProbe(join(root, 'sandbox-probe'))
+  console.log('Synthetic sandbox checked exact durable admission, scope, same-key replay and one-time consumption.')
 
   for (const output of logs) {
     for (const secret of sensitiveValues) assert.ok(!output.includes(secret), 'Runtime stdout contains a credential')

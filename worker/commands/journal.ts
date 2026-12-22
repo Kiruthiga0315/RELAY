@@ -1,10 +1,10 @@
 import { decryptCredential, encryptCredential, type CredentialEnvelope } from '../tenant/credentials'
 import type { Workflow } from '../tenant/schema'
 import { prepareMutation, type MutationInput, type PreparedMutation, type ReadResponses } from '../tms/contracts'
-import type { TmsResult } from '../tms/errors'
+import type { TmsFailure, TmsResult } from '../tms/errors'
 import type { RateBudget } from '../tms/transport'
 import { allowedDate } from '../tms/contracts'
-import { baseline, eligible, reconcile } from './policy'
+import { baseline, effectMatches, eligible, reconcile } from './policy'
 import { hasFreshReservation, mutationUrl, sendMutation } from './mutation'
 
 type LocalCase = { id: string; awb: string; workflow: Workflow; version: number; contact: string }
@@ -14,6 +14,7 @@ type Proposal = {
 }
 type Command = {
   id: string; logical_id: string; conversation_id: string; awb: string; authorized_version: number
+  workflow_version: number; created_at: number
   kind: PreparedMutation['kind']; envelope: string; baseline: string | null; status: string
   attempts: number; checks: number; fence: number; next_at: number | null; evidence: string | null
 }
@@ -25,6 +26,14 @@ type ProposalBody = {
 type CommandBody = ProposalBody & { key: string; logicalId: string; version: number }
 type Confirmation = { tenant: string; conversationId: string; awb: string; proposalId: string; revision: number; parcelRefused?: true }
 
+export type SandboxMutationScope = {
+  tenant: string
+  request: PreparedMutation
+  send: typeof fetch
+  mode: 'reattempt' | 'replay'
+  commandId?: string
+}
+
 interface JournalIO {
   storage: DurableObjectStorage
   tenant(): string | undefined
@@ -35,12 +44,14 @@ interface JournalIO {
   credential(): Promise<string | undefined>
   rate(): RateBudget
   syntheticMutation?: typeof fetch
+  sandbox?: SandboxMutationScope
 }
 
 const ttl = 5 * 60_000
 const lease = 15_000
 const pollDelay = 450
 const maxChecks = 3
+const commandLifetime = ttl + 2 * 60_000
 const deny = (code: string) => ({ ok: false as const, code })
 
 export class CommandJournal {
@@ -100,6 +111,7 @@ export class CommandJournal {
         current.version !== expected || current.contact !== 'ALLOWED' ||
         !['CONTACTED', 'COLLECTING', 'AWAITING_CONFIRMATION'].includes(current.workflow)) return deny('PROPOSAL_BLOCKED')
     const request = ready.value
+    if (this.io.sandbox && !this.canDispatchSandbox(request)) return deny('SANDBOX_SCOPE_MISMATCH')
     const shipment = await this.io.shipment(current.awb)
     if (!shipment.ok || !eligible(request, shipment.value, Date.now())) return deny('SHIPMENT_EVIDENCE_REQUIRED')
     const ownership = { awb: current.awb, status: shipment.value.status, optedOut: shipment.value.opted_out, at: Date.now() }
@@ -150,6 +162,7 @@ export class CommandJournal {
     const version = proposal.revision + 1
     try {
       body = await this.open<ProposalBody>(`relay:proposal:${proposal.id}`, proposal.envelope)
+      if (this.io.sandbox && !this.canDispatchSandbox(body.request)) return deny('SANDBOX_SCOPE_MISMATCH')
       if (body.request.kind === 'rto' && binding.parcelRefused !== true) return deny('EXPLICIT_REFUSAL_REQUIRED')
       if (existing) {
         const saved = await this.open<CommandBody>(`relay:command:${existing.id}`, existing.envelope)
@@ -171,7 +184,9 @@ export class CommandJournal {
       const current = this.local(binding.conversationId)
       if (!fresh || fresh.status !== 'ACTIVE' || fresh.expires_at <= Date.now() || !current ||
           current.contact !== 'ALLOWED' || current.workflow !== 'AWAITING_CONFIRMATION' || current.version !== binding.revision ||
-          this.quarantined(binding.awb) || this.humanOwned(binding.awb) || this.ordinaryConflict(binding.awb) || !this.validBusiness(body, Date.now())) {
+          this.quarantined(binding.awb) || this.humanOwned(binding.awb) || this.ordinaryConflict(binding.awb) ||
+          (this.io.sandbox && this.sql.exec("SELECT 1 FROM mutation_commands WHERE awb=? AND kind='reattempt'", binding.awb).toArray().length > 0) ||
+          !this.validBusiness(body, Date.now())) {
         this.event('confirmation_rejected', binding.conversationId)
         return deny('CONFIRMATION_STALE')
       }
@@ -187,9 +202,9 @@ export class CommandJournal {
     envelope: string, proposal: string | null) {
     const now = Date.now()
     this.sql.exec(`
-      INSERT INTO mutation_commands (id,logical_id,conversation_id,awb,authorized_version,kind,envelope,
-        proposal_id,status,next_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,'READY',?,?,?)
-    `, id, logical, current.id, current.awb, version, kind, envelope, proposal, now, now, now)
+      INSERT INTO mutation_commands (id,logical_id,conversation_id,awb,authorized_version,workflow_version,kind,envelope,
+        proposal_id,status,next_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'READY',?,?,?)
+    `, id, logical, current.id, current.awb, version, version, kind, envelope, proposal, now, now, now)
     this.event('command_admitted', current.id)
   }
 
@@ -199,6 +214,13 @@ export class CommandJournal {
       if (!current) return deny('UNKNOWN_CONVERSATION')
       if (current.contact !== 'SUPPRESSED') {
         this.sql.exec("UPDATE shipments SET contact='SUPPRESSED' WHERE awb=?", current.awb)
+        this.sql.exec(`
+          UPDATE mutation_commands SET workflow_version=workflow_version+1
+          WHERE awb=? AND kind<>'optOut' AND workflow_version=(
+            SELECT version FROM conversations WHERE id=mutation_commands.conversation_id
+                AND workflow IN ('COMMITTING','WRITE_UNCERTAIN','NEEDS_HUMAN')
+          )
+        `, current.awb)
         this.sql.exec('UPDATE conversations SET version=version+1 WHERE awb=?', current.awb)
         this.sql.exec("UPDATE action_proposals SET status='SUPERSEDED' WHERE awb=? AND status='ACTIVE'", current.awb)
         this.cancel(current.awb)
@@ -229,10 +251,10 @@ export class CommandJournal {
 
   private cancel(awb: string) {
     const now = Date.now()
-    const cancelled = this.sql.exec<Pick<Command, 'conversation_id' | 'authorized_version'>>(`
+    const cancelled = this.sql.exec<Pick<Command, 'id' | 'conversation_id' | 'workflow_version'>>(`
       UPDATE mutation_commands SET status='CANCELLED_BEFORE_DISPATCH',next_at=NULL,fence=fence+1,updated_at=?
       WHERE awb=? AND kind<>'optOut' AND status='READY' AND attempts=0
-      RETURNING conversation_id, authorized_version
+      RETURNING id, conversation_id, workflow_version
     `, now, awb).toArray()
     for (const row of cancelled) {
       this.projectWorkflow(row, 'NEEDS_HUMAN')
@@ -246,15 +268,16 @@ export class CommandJournal {
     for (const row of interrupted) this.event('replay_revoked_reconcile', row.conversation_id)
   }
 
-  private projectWorkflow(command: Pick<Command, 'conversation_id' | 'authorized_version'>, workflow: Workflow) {
-    // The first STOP may advance the version once; takeovers and other workflow changes stay fenced.
-    this.sql.exec(`
-      UPDATE conversations SET workflow=?
+  private projectWorkflow(command: Pick<Command, 'id' | 'conversation_id' | 'workflow_version'>, workflow: Workflow) {
+    const projected = this.sql.exec<{ version: number }>(`
+      UPDATE conversations SET workflow=?,version=version+1
       WHERE id=? AND workflow IN ('COMMITTING','WRITE_UNCERTAIN','NEEDS_HUMAN')
-      AND (version=? OR (version=? AND EXISTS (
-        SELECT 1 FROM shipments WHERE shipments.awb=conversations.awb AND contact='SUPPRESSED'
-      )))
-    `, workflow, command.conversation_id, command.authorized_version, command.authorized_version + 1)
+        AND version=? AND workflow<>?
+      RETURNING version
+    `, workflow, command.conversation_id, command.workflow_version, workflow).toArray()[0]
+    if (projected) {
+      this.sql.exec('UPDATE mutation_commands SET workflow_version=? WHERE id=?', projected.version, command.id)
+    }
   }
 
   private validBusiness(body: ProposalBody, now: number) {
@@ -272,10 +295,22 @@ export class CommandJournal {
         body.request.kind !== command.kind || body.logicalId !== command.logical_id || body.version !== command.authorized_version) return false
     if (command.kind === 'optOut') return current.contact === 'SUPPRESSED'
     return current.contact === 'ALLOWED' && current.workflow !== 'HUMAN_OWNED' &&
-      current.version === command.authorized_version && !this.humanOwned(command.awb) && !this.quarantined(command.awb) &&
+      current.version === command.workflow_version && !this.humanOwned(command.awb) && !this.quarantined(command.awb) &&
       this.validBusiness(body, Date.now()) &&
       this.sql.exec("SELECT 1 FROM action_proposals WHERE id=(SELECT proposal_id FROM mutation_commands WHERE id=?) AND status='CONSUMED' AND expires_at>?",
         command.id, Date.now()).toArray().length > 0
+  }
+
+  private matchesSandbox(request: PreparedMutation) {
+    const scope = this.io.sandbox
+    return scope !== undefined && scope.tenant === this.io.tenant() && request.kind === 'reattempt' &&
+      request.awb === scope.request.awb && request.method === scope.request.method &&
+      request.path === scope.request.path && request.contentType === scope.request.contentType &&
+      request.body === scope.request.body
+  }
+
+  private canDispatchSandbox(request: PreparedMutation) {
+    return this.io.sandbox?.mode === 'reattempt' && this.matchesSandbox(request)
   }
 
   async replay(id: string) {
@@ -297,6 +332,58 @@ export class CommandJournal {
     }))
   }
 
+  async sandboxReplay(id: string) {
+    const scope = this.io.sandbox
+    const command = this.command(id)
+    if (scope?.mode !== 'replay' || scope.commandId !== id || !command ||
+        command.attempts !== 1 || !['OBSERVED', 'VERIFIED'].includes(command.status)) return deny('SANDBOX_REPLAY_BLOCKED')
+    let data: CommandBody
+    try { data = await this.open<CommandBody>(`relay:command:${id}`, command.envelope) }
+    catch { return deny('COMMAND_PROTECTION_FAILED') }
+    if (!this.matchesSandbox(data.request) || data.logicalId !== command.logical_id ||
+        data.version !== command.authorized_version || data.request.awb !== command.awb) return deny('SANDBOX_SCOPE_MISMATCH')
+
+    const before = await this.io.shipment(command.awb)
+    if (!before.ok || !effectMatches(data.request, before.value) || before.value.opted_out !== false) {
+      return deny('SANDBOX_REPLAY_EVIDENCE_REQUIRED')
+    }
+    const credential = await this.io.credential()
+    if (!credential) return deny('CREDENTIAL_UNAVAILABLE')
+    const rate = this.io.rate()
+    const url = mutationUrl(data.request)
+    const signal = AbortSignal.timeout(2_000)
+    const claim = this.tx(() => {
+      const current = this.command(id)
+      const conversation = this.local(command.conversation_id)
+      const prior = this.sql.exec("SELECT 1 FROM events WHERE kind='sandbox_replay_claimed' AND conversation_id=?",
+        command.conversation_id).toArray().length > 0
+      if (!current || current.envelope !== command.envelope || current.attempts !== 1 ||
+          current.status !== command.status || current.fence !== command.fence || !conversation ||
+          conversation.contact !== 'ALLOWED' || conversation.workflow === 'HUMAN_OWNED' ||
+          conversation.version !== current.workflow_version || this.humanOwned(command.awb) || this.quarantined(command.awb) ||
+          prior || signal.aborted) return deny('SANDBOX_REPLAY_BLOCKED')
+      const reserved = rate.reserve()
+      if (!reserved.allowed) return deny('SANDBOX_REPLAY_DEFERRED')
+      this.event('sandbox_replay_claimed', command.conversation_id)
+      return { ok: true as const, reservedAt: Date.now() }
+    })
+    if (!claim.ok) return claim
+    if (!hasFreshReservation(claim.reservedAt, Date.now()) || signal.aborted) return deny('SANDBOX_REPLAY_RESERVATION_EXPIRED')
+    const outcome = await sendMutation(scope.send, url, credential, data.request, data.key, rate, signal)
+    const after = await this.io.shipment(command.awb)
+    const comparison = !after.ok ? { available: false as const, code: after.code } : {
+      available: true as const,
+      exactAppointment: effectMatches(data.request, after.value),
+      sameStatus: after.value.status === before.value.status,
+      sameOptOut: after.value.opted_out === before.value.opted_out,
+      sameTimeline: JSON.stringify(after.value.timeline) === JSON.stringify(before.value.timeline),
+      timelineBefore: before.value.timeline.length,
+      timelineAfter: after.value.timeline.length,
+    }
+    this.event('sandbox_replay_checked', command.conversation_id)
+    return { ok: true as const, outcome, comparison, command: this.status(id) }
+  }
+
   status(id: string) {
     const row = this.command(id)
     return row ? { status: row.status, attempts: row.attempts, evidence: row.evidence, nextAt: row.next_at } : null
@@ -304,10 +391,11 @@ export class CommandJournal {
 
   private finish(command: Command, status: string, next: number | null, evidence: string | null = null, error: string | null = null) {
     this.tx(() => {
-      const result = this.sql.exec(`
+      const result = this.sql.exec<Pick<Command, 'id' | 'conversation_id' | 'workflow_version'>>(`
         UPDATE mutation_commands SET status=?,next_at=?,evidence=?,last_error=?,updated_at=? WHERE id=? AND fence=? AND next_at>?
-      `, status, next, evidence, error, Date.now(), command.id, command.fence, Date.now())
-      if (!result.rowsWritten) return
+        RETURNING id, conversation_id, workflow_version
+      `, status, next, evidence, error, Date.now(), command.id, command.fence, Date.now()).toArray()[0]
+      if (!result) return
       this.event(`command_${status.toLowerCase()}`, command.conversation_id)
       const workflows: Record<string, Workflow> = {
         VERIFIED: 'VERIFIED_RESOLVED', RESPONSE_UNVERIFIED: 'WRITE_UNCERTAIN',
@@ -316,7 +404,7 @@ export class CommandJournal {
       }
       const workflow = workflows[status]
       if (workflow && command.kind !== 'optOut') {
-        this.projectWorkflow(command, workflow)
+        this.projectWorkflow(result, workflow)
       }
     })
   }
@@ -358,14 +446,21 @@ export class CommandJournal {
   }
 
   async step() {
-    if (!this.io.syntheticMutation) return
-    await this.materializeOptOut()
+    const sandbox = this.io.sandbox
+    const fetcher = this.io.syntheticMutation ?? sandbox?.send
+    if (!fetcher) return
+    if (this.io.syntheticMutation) await this.materializeOptOut()
     const now = Date.now()
     const command = this.sql.exec<Command>(`
       UPDATE mutation_commands SET fence=fence+1,next_at=?
-      WHERE id=(SELECT id FROM mutation_commands WHERE next_at<=? ORDER BY CASE WHEN status='READY' THEN 1 ELSE 0 END,next_at,id LIMIT 1) RETURNING *
-    `, now + lease, now).toArray()[0]
+      WHERE id=(SELECT id FROM mutation_commands WHERE next_at<=? AND (? IS NULL OR (awb=? AND kind='reattempt'))
+        ORDER BY CASE WHEN status='READY' THEN 1 ELSE 0 END,next_at,id LIMIT 1) RETURNING *
+    `, now + lease, now, sandbox?.request.awb ?? null, sandbox?.request.awb ?? null).toArray()[0]
     if (!command) return
+    if (now >= command.created_at + commandLifetime) {
+      this.finish(command, 'NEEDS_HUMAN', null, command.evidence, 'RECOVERY_DEADLINE')
+      return
+    }
     let data: CommandBody
     try { data = await this.open<CommandBody>(`relay:command:${command.id}`, command.envelope) }
     catch {
@@ -385,7 +480,11 @@ export class CommandJournal {
       await this.verify(command, data)
       return
     }
-    await this.dispatch(command, data, this.io.syntheticMutation)
+    if (sandbox && (!this.canDispatchSandbox(data.request) || command.attempts !== 0)) {
+      this.blockDispatch(command, 'SANDBOX_SCOPE_MISMATCH')
+      return
+    }
+    await this.dispatch(command, data, fetcher)
   }
 
   private async dispatch(command: Command, data: CommandBody, fetcher: typeof fetch) {
@@ -395,6 +494,10 @@ export class CommandJournal {
     }
     const before = await this.io.shipment(command.awb)
     if (!before.ok) {
+      if (this.quotaDeferred(before)) {
+        this.deferCheck(command, before.retryAt)
+        return
+      }
       this.retryCheck(command, command.attempts ? 'WRITE_UNCERTAIN' : 'READY',
         command.attempts ? 'READ_UNAVAILABLE' : null, before.retryAt)
       return
@@ -443,7 +546,7 @@ export class CommandJournal {
       const reservedAt = Date.now()
       const reserved = rate.reserve()
       if (!reserved.allowed) {
-        this.sql.exec('UPDATE mutation_commands SET next_at=? WHERE id=?', reserved.retryAt, current.id)
+        this.deferCheck(current, reserved.retryAt)
         return false
       }
       this.sql.exec(`UPDATE mutation_commands SET status='DISPATCHING',baseline=?,attempts=attempts+1,checks=0,
@@ -479,8 +582,12 @@ export class CommandJournal {
   private async verify(command: Command, data: CommandBody) {
     const before = await this.readBaseline(command)
     if (!before) return
-    this.event('reconciliation_attempted', command.conversation_id)
     const shipment = await this.io.shipment(data.request.awb)
+    if (!shipment.ok && this.quotaDeferred(shipment)) {
+      this.deferCheck(command, shipment.retryAt)
+      return
+    }
+    this.event('reconciliation_attempted', command.conversation_id)
     const evidence = shipment.ok ? reconcile(data.request, data.key, before, shipment.value) : 'READ_UNAVAILABLE'
     this.recordEvidence(command, evidence, shipment.ok ? undefined : shipment.retryAt)
   }
@@ -498,7 +605,21 @@ export class CommandJournal {
       if (!changed.rowsWritten) return
       const exhausted = command.checks + 1 >= maxChecks
       this.finish(command, exhausted ? 'NEEDS_HUMAN' : pending,
-        exhausted ? null : Math.max(Date.now() + pollDelay, retryAt ?? 0), evidence)
+        exhausted ? null : this.nextCheckAt(command, retryAt), evidence)
     })
+  }
+
+  private quotaDeferred(result: TmsFailure) {
+    return (result.code === 'DEFERRED' && result.dispatch === 'not_dispatched') ||
+      ((result.code === 'DEFERRED' || result.code === 'RATE_LIMITED') && result.status === 429)
+  }
+
+  private nextCheckAt(command: Command, retryAt?: number) {
+    return Math.min(command.created_at + commandLifetime, Math.max(Date.now() + pollDelay, retryAt ?? 0))
+  }
+
+  private deferCheck(command: Command, retryAt?: number) {
+    this.sql.exec('UPDATE mutation_commands SET next_at=? WHERE id=? AND fence=? AND next_at>?',
+      this.nextCheckAt(command, retryAt), command.id, command.fence, Date.now())
   }
 }

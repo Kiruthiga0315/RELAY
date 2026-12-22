@@ -162,6 +162,34 @@ export class TenantCoordinator extends Coordinator {
     sqliteRateBudget(this.ctx.storage, 27).deferUntil(Date.now() + ms)
   }
 
+  async exerciseDeferredReadBack(id: string, expired: boolean) {
+    this.sql.exec('UPDATE tms_cooldown SET until_ms=0 WHERE id=1')
+    this.delayOutbound(20_000)
+    this.sql.exec(`UPDATE mutation_commands SET status='WRITE_UNCERTAIN',checks=0,next_at=?,
+      created_at=CASE WHEN ? THEN 0 ELSE created_at END WHERE id=?`, Date.now(), Number(expired), id)
+    await this.alarm()
+    const readBack = () => this.sql.exec<{ checks: number; status: string; next_at: number | null }>(
+      'SELECT checks,status,next_at FROM mutation_commands WHERE id=?', id,
+    ).one()
+    if (expired) {
+      const row = readBack()
+      check(row.checks === 0 && row.status === 'NEEDS_HUMAN' && row.next_at === null, 'cooldown cannot extend recovery past deadline')
+    } else {
+      for (let wake = 0; wake < 3; wake++) {
+        const row = readBack()
+        check(row.checks === 0 && row.status === 'WRITE_UNCERTAIN' && row.next_at !== null, 'quota deferral preserved the verification budget')
+        this.sql.exec('UPDATE mutation_commands SET next_at=? WHERE id=?', Date.now(), id)
+        await this.alarm()
+      }
+    }
+    this.sql.exec('UPDATE tms_cooldown SET until_ms=0 WHERE id=1')
+    if (!expired) {
+      this.sql.exec('UPDATE mutation_commands SET next_at=? WHERE id=?', Date.now(), id)
+      await this.alarm()
+      check(readBack().status === 'VERIFIED', 'read-back resumes after quota deferrals')
+    }
+  }
+
   tamperCommand(id: string) {
     this.sql.exec("UPDATE mutation_commands SET envelope='{}' WHERE id=?", id)
   }
@@ -482,6 +510,11 @@ async function verifyCommands(env: TestEnv) {
     'duplicate confirmation and shipment-wide exclusion')
   check((await a.commandStatus(first.commandId))?.attempts === 0, 'journal exists before dispatch')
   check((await waitFor(a, first.commandId, ['VERIFIED'])).evidence === 'ATTRIBUTED', 'lost response independently verified')
+  const resolved = await a.getCase('restart-case')
+  check(resolved?.workflow === 'VERIFIED_RESOLVED' && resolved.version > restart.revision + 1,
+    'journal projection advances the conversation version')
+  check(!(await a.takeOver('restart-case', restart.revision + 1)).ok,
+    'a stale committing version cannot take over the resolved conversation')
   check((await a.commandHistory('cmd-lost')).length === 1, 'lost response did not cause blind replay')
   await a.editEncryptedProposal(restart.proposalId, env.TENANT_ENCRYPTION_KEY, identity, 'body')
   const conflictingBody = await a.confirmAction(restart)
@@ -635,6 +668,9 @@ async function verifyAdditionalPolicy(env: TestEnv) {
     (await fenced.commandHistory('cmd-fenced')).length === 1, 'stale dispatch completion fenced')
   const expiredReplay = await fenced.authorizeReplay(fencedCommand.commandId)
   check(!expiredReplay.ok, 'verified or stale command cannot replay')
+  await fenced.exerciseDeferredReadBack(fencedCommand.commandId, false)
+  await fenced.exerciseDeferredReadBack(fencedCommand.commandId, true)
+  check((await fenced.commandHistory('cmd-fenced')).length === 1, 'deferred recovery never sends a second POST')
   const timeoutProposal = await caseProposal(fenced, 'timeout', {
     kind: 'reattempt', awb: 'cmd-timeout', body: { date: nextDate(), slot: 'morning', note: '' },
   })
