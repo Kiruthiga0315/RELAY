@@ -1,0 +1,21 @@
+node_modules/
+dist/
+coverage/
+.wrangler/
+.dev.vars*
+.env*
+!/.env.example
+!/.dev.vars.example
+*.log
+.DS_Store
+playwright-report/
+test-results/
+.local/
+private/
+data/raw/
+data/private/
+*.zip
+*.jsonl
+
+# The owner supplied this reference for local use.
+/RELAY_Zero_Budget_Execution_Specification_v2.md

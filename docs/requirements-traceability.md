@@ -1,0 +1,32 @@
+# Requirements traceability
+
+The owner-supplied registered Build-track dashboard is the competition source. References below name the relevant panel or pilot document. Dates are gates from the v2 plan. Evidence columns describe acceptance checks still needed unless indicated otherwise.
+
+| ID | Official source | Requirement | Planned component and phase | Acceptance evidence | Current status | Dependencies and limitations |
+| --- | --- | --- | --- | --- | --- | --- |
+| M1 | Dashboard, mandatory items; client brief and kickoff | Two-page discovery note on users, process, scope, metrics and risk | Discovery note, 01B | Source-checked discovery and two-page A4 proof | IMPLEMENTED | Owner submission review pending. |
+| M2 | Dashboard, mandatory items; TMS PDF | Sandboxed client with pagination, rate limiting, retries/backoff and idempotent writes | TMS client and journal, Day 01/02 after 01C | Full pagination, per-key load, dropped response and same-key replay tests | PLANNED | Requires tenant runtime and approval for real sandbox checks. |
+| M3 | Dashboard, mandatory items; kickoff | Reason-specific, multilingual chat; structured confirmed action; one reminder and polite closure | Shared conversation flow, Day 02–03 | EN, HI, Hinglish and TA runs including missed shipment, incorrect PIN, no reply, refusal and abuse | PLANNED | Needs tenant state and interpreter/fallback tests. |
+| M4 | Dashboard, mandatory items; TMS PDF | Execute confirmed TMS writes and preserve per-shipment timeline evidence | Journal and independent reconciliation, Day 02 | Real authorization-to-write-to-verified-timeline trace | PLANNED | Independent read-back schemas and ambiguous effects need verification. |
+| M5 | Dashboard, mandatory items; kickoff | Live filters, conversation view, takeover and operational metrics | Operations console, Day 03 | Live queue, takeover race and reproducible metrics | PLANNED | Needs tenant state; rescued deliveries require downstream outcome evidence. |
+| M6 | Dashboard, mandatory items; client brief and kickoff | Mask PII; prohibit forbidden promises; honor STOP | Consent, policy, redaction and release checks, Day 02–04 | Suppression, redaction and unauthorized-write regression tests | PLANNED | Policy specified in 01B; runtime enforcement remains untested. |
+| G1 | Dashboard, goals; pilot README | Evaluate 300 sample conversations and measure outcome accuracy and recovery cost | Isolated turn-by-turn harness, Day 04 | Scored outcomes and fields, measured cost/latency, safety and held-out variants | PLANNED | Fixtures inspected; agent and live outcome data needed. |
+| G2 | Dashboard, goals | Configure tone, allowed actions and languages by brand | Tenant brand config, Day 03–04 | Versioned config tests and universal safety precedence | PLANNED | Requires tenant persistence and policy. |
+| B1 | Dashboard, bonus; kickoff | Outbound voice for eligible non-responders | Consent-gated web voice, Day 04 if eligible | Real session, consent and non-response gates, STOP and offline tests | BLOCKED | Organizer confirmation needed for in-app voice eligibility. No paid PSTN planned. |
+| B2 | Dashboard, bonus; TMS PDF | Actual PIN serviceability | TMS PIN lookup and validation, Day 02 | Verified serviceable, invalid and unserviceable PINs plus outage cases | PLANNED | HTTP status alone cannot establish serviceability. |
+| B3 | Dashboard, bonus | Native Tamil or Hindi replies | Templates and interpreter, Day 03–04 | Native-script end-to-end tests and fluent review | PLANNED | Requires language and script verification. |
+| EVAL | Dashboard, evaluation hooks | Exact routes using evaluator-provided key; finish acting before returning reply | Shared orchestrator and evaluation API, Day 02 | Exact-shape test, real fresh tenant and independently verified write | PLANNED | Pending outcome wording should be checked with organizer. |
+| ENG | Dashboard, submission and checklist | Public fresh repository, reproducible engineering, live URL and walkthrough | Foundation 01A, Worker verification 01C, release Days 04–05 | Owner-approved publication, incognito smoke, docs, working tests and live endpoint evidence | PARTIAL | Local foundation passes. Repo and app are unpublished. |
+
+## Official scoring and reconciliation
+
+The dashboard checklist shows 100 core points: discovery 10, TMS 15, conversation 20, write-back 15, operations 15, safety 10, engineering 15. The FAQ describes up to 30 bonus points with scoring capped at 100, and Round 2 weighted 50% live project and 50% AI walkthrough, ranked within level. No per-bonus allocation is established. Registered submission closes **27 December 2026 at 11:59 PM IST**. The live link is required through **31 January 2027**.
+
+| Sources and section | Difference | Operational impact and proposed resolution | Owner approval |
+| --- | --- | --- | --- |
+| Registered FAQ, scoring vs v2 §2 rubric | FAQ specifies an overall cap; v2 lists a bonus row without the cap | Use the FAQ wording and prioritize mandatory evidence. Avoid a claim of a 130-point score. | No |
+| Registered deadline panel vs v2 §2 earlier public-rules note | Dashboard says 27 December. v2 preserves an earlier possible public date of 26 December and a 26 December internal cutoff | Use the registered deadline for submission and keep the earlier date as an internal buffer. The earlier public-rules wording was not independently rechecked. | No |
+| Registered bonus vs v2 §8 voice design | Registered wording says outbound voice; it does not settle eligibility of in-app voice | Obtain organizer confirmation before allocating bonus work or claiming it. | Owner decision if eligibility is confirmed |
+| TMS PDF vs v2 §§4, 9 | The one-page PDF omits detailed PIN flags, response schemas and some example values present in v2 | Record the fields as earlier observations or open schemas. Independently verify before relying on them in runtime contracts. | Approval needed for later live sandbox work |
+| Registered message hook vs v2 §9 pending behavior | Dashboard describes replying after acting. It does not define an uncertain-write response | Preserve shape and avoid false success. Ask organizer how pending replies are scored before release. | Owner review of the clarification |
+| Kickoff, prepaid discussion vs v2 §§7, 9 | Kickoff says TMS sends the payment link; v2 describes use of an actual returned link | Verify the mode change and renderer contract. Only surface an authorized link actually supplied by TMS; never generate one. | No |
