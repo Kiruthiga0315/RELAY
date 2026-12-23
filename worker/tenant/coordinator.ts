@@ -14,8 +14,11 @@ import { sqliteRateBudget, rateLimit } from '../tms/rate-limit'
 import { authorizedOperator, type OperatorGrant } from '../commands/operator'
 import { tmsOrigin } from '../tms/contracts'
 import { validTmsCredential } from '../tms/transport'
+import { EvaluatorSession } from '../evaluator/session'
+import { sealEvaluatorHandle } from '../evaluator/handle'
 
 interface TenantSettings {
+  EVAL_ENABLED?: string
   TENANT_IDENTITY_KEY?: string
   TENANT_ENCRYPTION_KEY?: string
   TMS_BASE_URL?: string
@@ -50,6 +53,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   #sendTmsRequest: typeof fetch
   #journal: CommandJournal
   #conversation: ConversationOrchestrator
+  #evaluator: EvaluatorSession
   #syntheticMutation: boolean
   #nativeMutation: boolean
   #sandbox?: SandboxMutationScope
@@ -113,6 +117,29 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         return commit()
       }),
     })
+    this.#evaluator = new EvaluatorSession({
+      storage: ctx.storage,
+      start: (awb) => this.startRecovery(awb),
+      get: (id) => this.getRecovery(id),
+      turn: (turn) => this.processRecoveryTurn(turn),
+      mint: (id) => {
+        const tenant = ctx.id.name
+        if (!tenant) throw new Error('Tenant unavailable')
+        return sealEvaluatorHandle(env.TENANT_ENCRYPTION_KEY, { tenant, id })
+      },
+      now: Date.now,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    })
+  }
+
+  startEvaluation(awb: string) {
+    if (this.env.EVAL_ENABLED !== 'true') return { ok: false as const, code: 'NOT_FOUND' as const }
+    return this.#evaluator.start(awb)
+  }
+
+  evaluateMessage(id: string, handle: string, text: string) {
+    if (this.env.EVAL_ENABLED !== 'true') return { ok: false as const, code: 'NOT_FOUND' as const }
+    return this.#evaluator.message(id, handle, text)
   }
 
   startRecovery(awb: string, locale?: Locale) {

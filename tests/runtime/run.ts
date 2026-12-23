@@ -4,8 +4,10 @@ import { randomBytes } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
+import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { verifySandboxProbe } from './sandbox-test.ts'
+import { evaluatorDisabled, resumeEvaluator, verifyEvaluator } from './evaluator.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const root = await mkdtemp(join(tmpdir(), 'relay-runtime-'))
@@ -31,14 +33,28 @@ const operatorKey = randomBytes(32).toString('hex')
 const sensitiveValues = [...rawMarkers, token, identityKey, encryptionKey, operatorKey]
 const logs: string[] = []
 
-async function start(directory: string, config: unknown) {
+async function loopbackPort() {
+  const server = createServer()
+  await new Promise<void>((resolveListen, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolveListen)
+  })
+  const address = server.address()
+  await new Promise<void>((resolveClose, reject) => server.close((error) => error ? reject(error) : resolveClose()))
+  assert.ok(address && typeof address !== 'string')
+  return address.port
+}
+
+async function start(directory: string, config: unknown, quiet = false) {
   await mkdir(directory, { recursive: true })
   const configPath = join(directory, 'wrangler.jsonc')
   await writeFile(configPath, JSON.stringify(config), { mode: 0o600 })
+  const port = quiet ? await loopbackPort() : 0
   const child = spawn(process.execPath, [
     join(repo, 'node_modules/wrangler/bin/wrangler.js'),
-    'dev', '--local', '--ip', '127.0.0.1', '--port', '0',
+    'dev', '--local', '--ip', '127.0.0.1', '--port', String(port),
     '--inspector-port', '0', '--persist-to', join(directory, 'state'), '--config', configPath,
+    ...(quiet ? ['--log-level', 'warn'] : []),
   ], {
     cwd: directory,
     detached: true,
@@ -82,6 +98,14 @@ async function start(directory: string, config: unknown) {
   try {
     const url = await poll(async () => {
       if (child.exitCode !== null) throw new Error('Wrangler exited before readiness')
+      if (quiet) {
+        const local = 'http://127.0.0.1:' + port
+        try {
+          const response = await fetch(local + '/api/health', { signal: AbortSignal.timeout(400) })
+          if (response.ok) return local
+        } catch { /* The listener is starting. */ }
+        return
+      }
       return output.match(/Ready on (http:\/\/127\.0\.0\.1:\d+)/)?.[1]
     }, 25_000, 'Wrangler readiness')
     return { url, output: () => output, stop }
@@ -169,6 +193,7 @@ try {
     const homepage = await fetch(defaultWorker.url + '/')
     assert.equal(homepage.status, 200)
     assert.match(await homepage.text(), /id="root"/)
+    await evaluatorDisabled(defaultWorker.url)
   } finally {
     await defaultWorker.stop()
   }
@@ -428,6 +453,38 @@ try {
     await nativeRestart.stop()
   }
 
+  const evaluatorDirectory = join(root, 'evaluator')
+  await mkdir(evaluatorDirectory)
+  const fixtureVars = await readFile(join(fixtureDirectory, '.dev.vars'), 'utf8')
+  await writeFile(join(evaluatorDirectory, '.dev.vars'), fixtureVars + 'EVAL_ENABLED=TRUE\n', { mode: 0o600 })
+  const malformedGate = await start(evaluatorDirectory, fixture)
+  try {
+    await evaluatorDisabled(malformedGate.url)
+  } finally {
+    await malformedGate.stop()
+  }
+  await writeFile(join(evaluatorDirectory, '.dev.vars'), fixtureVars + 'EVAL_ENABLED=true\n', { mode: 0o600 })
+  const evaluator = await start(evaluatorDirectory, fixture, true)
+  let evalEvidence: Awaited<ReturnType<typeof verifyEvaluator>> | undefined
+  try {
+    evalEvidence = await verifyEvaluator(evaluator.url, token)
+  } finally {
+    await evaluator.stop(evalEvidence !== undefined)
+  }
+  assert.ok(evalEvidence)
+  await evalEvidence.outstanding
+  const evaluatorRestart = await start(evaluatorDirectory, fixture, true)
+  try {
+    const restarted = await resumeEvaluator(evaluatorRestart.url, token, evalEvidence.restart)
+    console.log('EVALUATOR_EVIDENCE ' + JSON.stringify({ evidence: evalEvidence.evidence, restarted, defaultDisabled: true, malformedDisabled: true }))
+  } finally {
+    await evaluatorRestart.stop()
+  }
+  for (const handle of evalEvidence.handles) {
+    assert.ok(logs.every((output) => !output.includes(handle)), 'Wrangler stdout leaked an evaluator handle')
+    assert.ok(!(await readFile(join(evaluatorDirectory, 'wrangler.log'), 'utf8')).includes(handle), 'Wrangler debug log leaked an evaluator handle')
+  }
+
   await verifySandboxProbe(join(root, 'sandbox-probe'))
   console.log('Synthetic sandbox checked exact durable admission, scope, same-key replay and one-time consumption.')
 
@@ -439,6 +496,7 @@ try {
   await scanDirectory(nativeDirectory)
   await scanDirectory(migrationDirectory)
   await scanDirectory(conversationDirectory)
+  await scanDirectory(evaluatorDirectory)
   await scanDirectory(join(repo, 'dist'))
   console.log('All Wrangler sessions shut down. Targeted credential markers absent from runtime logs, SQLite state and browser assets.')
 } finally {

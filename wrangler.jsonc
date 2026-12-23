@@ -3,6 +3,12 @@
   "name": "relay-ndr",
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-22",
+  "vars": {
+    "EVAL_ENABLED": "false"
+  },
+  "observability": {
+    "enabled": false
+  },
   "durable_objects": {
     "bindings": [
       {

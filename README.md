@@ -42,7 +42,7 @@ The Worker handler returns HTTP 200 and the following JSON for `GET /api/health`
 
 The health contract retains the Phase 01A response, which indicates that the HTTP handler is responding. The Phase 01C runtime suite independently verifies the SQLite binding, tenant isolation, persistence, and alarms. The current suite uses loopback Wrangler sessions, historical schema upgrades, native-path fetch interception and a synthetic probe, a private temporary state directory, and generated synthetic test bindings. It closes the sessions and removes the temporary state afterward. The normal Worker exposes no test routes.
 
-Customer chat, the AI interpreter, evaluator API, operations console and deployment are planned. The default Worker exposes the health route and static frontend. Live sandbox evidence is limited to the controlled Phase 01F probe; ordinary live mutation transport remains disabled.
+The default Worker exposes the health route and static frontend. Customer chat, hosted AI, operations console and deployment remain planned. Live sandbox evidence is limited to the controlled Phase 01F probe. Ordinary live mutation transport remains disabled.
 
 ## Private reference material
 
@@ -90,3 +90,7 @@ The internal interpreter recognizes bounded English, Hindi, Hinglish and Tamil p
 ## Phase 02C conversation orchestration
 
 A shared internal tenant Durable Object interface coordinates reason-specific recovery, exact confirmation, STOP, reminders, human takeover and truthful command outcomes. English, Hindi, Hinglish and Tamil responses come from local templates. The [Phase 02C review](docs/phase-02c-review.md) records the synthetic evidence and remaining gates. The [Phase 02D handoff](docs/phase-02d-handoff.md) specifies the server-only interface and registered evaluator shapes.
+
+## Phase 02D evaluator
+
+The registered evaluator endpoints use the shared conversation orchestrator. The checked-in configuration sets `EVAL_ENABLED=false`. Only a trusted exact `EVAL_ENABLED=true`, valid existing tenant identity and encryption configuration, and the appropriate separately controlled TMS transport can activate the complete flow. Local tests intercept the provider boundary. The [Phase 02D review](docs/phase-02d-review.md) records the exact JSON shapes and safeguards.

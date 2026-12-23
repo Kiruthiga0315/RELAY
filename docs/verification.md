@@ -287,3 +287,7 @@ All six baseline and final checks exited zero. Expanded test comparison retained
 The [Phase 02C review](phase-02c-review.md) records the regression commands, baseline and final inventories, synthetic workflow and migration evidence, and evidence limits. Provider behavior in the added Wrangler cases is intercepted. The cases record authorized request counts and independent read-back separately from customer or carrier outcomes.
 
 Phase 02C.1 preserves all 303 accepted tests and adds 33 consent tests. The 14-session Wrangler regression keeps the original 35 workflows and adds ten targeted consent cases and a durable restart check within the existing conversation sessions. Runtime assertions cover unrelated shipment confirmations, zero provider requests for consent, and committed consent evidence. The separate consent audit addendum preserves the original Phase 02C archive and records the final regression and independent review. No voice call, hosted inference, live TMS request or customer outreach was performed.
+
+## Phase 02D evaluator verification
+
+The [Phase 02D review](phase-02d-review.md) and separate audit archive record exact-JSON HTTP tests against synthetic provider fixtures, accepted baseline preservation, migration and restart evidence and independent adversarial retests. Captured response timings are localhost synthetic observations. Organizer compatibility, live provider behavior and production logging remain unevaluated.

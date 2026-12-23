@@ -9,6 +9,7 @@ import { operatorGrantMessage, type OperatorGrant } from '../../worker/commands/
 import { initializeSchema, schemaVersion } from '../../worker/tenant/schema'
 import { sqliteRateBudget, rateLimit } from '../../worker/tms/rate-limit'
 import { tmsOrigin } from '../../worker/tms/contracts'
+import { openEvaluatorHandle } from '../../worker/evaluator/handle'
 
 interface TestEnv extends Omit<TenantEnv, 'TENANTS'> {
   TENANTS: DurableObjectNamespace<TenantCoordinator>
@@ -17,6 +18,7 @@ interface TestEnv extends Omit<TenantEnv, 'TENANTS'> {
   OPS_RESOLUTION_KEY?: string
   RELAY_RUNTIME_TESTS?: string
   RELAY_RUNTIME_TOKEN?: string
+  EVAL_ENABLED?: string
 }
 
 const credentialA = 'synthetic-relay-runtime-credential-alpha'
@@ -178,6 +180,41 @@ export class TenantCoordinator extends Coordinator {
   }
 
   runRecoveryAlarm() { return this.alarm() }
+
+  async evaluatorFixture(id: string, operation: string) {
+    const local = this.getCase(id)
+    check(local?.awb.startsWith('cmd-conv-eval-'), 'isolated evaluator fixture')
+    if (operation === 'takeover') await this.takeOverRecovery(id, local.version)
+    if (operation === 'expire' || operation === 'remind') {
+      await this.setRecoveryTimer(id, local.awb, operation === 'expire' ? 'expiry' : 'reminder')
+      if (operation === 'expire') {
+        this.sql.exec("UPDATE mutation_commands SET next_at=? WHERE conversation_id=? AND status='READY'", Date.now(), id)
+      }
+      await this.alarm()
+    }
+    if (operation === 'cooldown') this.delayOutbound(3900)
+    if (operation === 'long-cooldown') this.delayOutbound(9000)
+    if (operation === 'interrupt') {
+      const key = `evaluator:v1:${id}`
+      const state = this.ctx.storage.kv.get<object>(key)
+      check(state, 'evaluator fixture session available')
+      this.ctx.storage.kv.put(key, { ...state, interrupted: 'synthetic-incomplete-turn' })
+    }
+    if (operation === 'hidden-proposal') {
+      const read = await this.getRecovery(id)
+      check(read.ok, 'evaluator fixture turn available')
+      const result = await this.processRecoveryTurn({
+        id, messageId: crypto.randomUUID(), expectedRevision: read.conversation.revision,
+        input: { kind: 'text', text: `Please deliver ${nextDate()} morning` },
+      })
+      check(result.ok && result.conversation.proposal?.kind === 'reattempt', 'unexposed proposal created through shared path')
+    }
+    const result = await this.getRecovery(id)
+    check(result.ok, 'evaluator fixture snapshot available')
+    const { deadline, workflow, contact, voice, ownership, command, proposal, revision, optOut } = result.conversation
+    return { deadline, workflow, contact, voice, ownership, command, proposal, revision, optOut,
+      ...this.recoveryEvidence(local.awb, id) }
+  }
 
   verifyV6Rollback() {
     const rollback = new Error('Restore the pre-test schema')
@@ -977,13 +1014,19 @@ async function verifyNativeRestart(env: TestEnv, id: string) {
 export default {
   async fetch(request: Request, env: TestEnv) {
     const url = new URL(request.url)
-    if (!url.pathname.startsWith('/__runtime/')) return healthApp.fetch(request)
+    if (!url.pathname.startsWith('/__runtime/')) return healthApp.fetch(request, env)
     if (url.hostname !== '127.0.0.1' || request.method !== 'POST' || env.RELAY_RUNTIME_TESTS !== '1' ||
         !env.RELAY_RUNTIME_TOKEN || request.headers.get('Authorization') !== `Bearer ${env.RELAY_RUNTIME_TOKEN}`) {
       return new Response('Not Found', { status: 404 })
     }
     try {
       switch (url.pathname) {
+        case '/__runtime/evaluator': {
+          const { handle, operation } = await request.json<{handle: string; operation: string}>()
+          const route = await openEvaluatorHandle(env.TENANT_ENCRYPTION_KEY, handle)
+          check(route, 'test evaluator route')
+          return Response.json(await env.TENANTS.getByName(route.tenant).evaluatorFixture(route.id, operation))
+        }
         case '/__runtime/prepare': return Response.json(await prepare(env))
         case '/__runtime/conversation': return Response.json(await verifyRecovery((secret) => rateTenant(env, secret).then(({ stub }) => stub)))
         case '/__runtime/conversation-resume': return Response.json(await resumeRecovery(

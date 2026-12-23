@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest'
 import worker from '../../worker/app'
 
+it.each([undefined, '', 'TRUE', '1', 'true '])('evaluator gate fails closed for %j without binding a tenant', async (EVAL_ENABLED) => {
+  let accessed = false
+  const response = await worker.request('/api/eval/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ awb: 'synthetic-shipment', tms_api_key: 'synthetic-key' }),
+  }, {
+    EVAL_ENABLED,
+    get TENANTS() { accessed = true; return undefined },
+  })
+  expect(response.status).toBe(404)
+  expect(response.headers.get('cache-control')).toBe('no-store')
+  expect(accessed).toBe(false)
+})
+
 const bindings = {
   DEMO_TMS_API_KEY: 'synthetic-tms-secret',
   TENANT_ENCRYPTION_KEY: 'synthetic-encryption-secret',

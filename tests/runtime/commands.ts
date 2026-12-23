@@ -23,6 +23,7 @@ export async function syntheticCommands(storage: DurableObjectStorage, request: 
       !([commandKey, policyKey, extraKey, fenceKey].some((key) => request.headers.get('Authorization') === `Bearer ${key}`) || conversationCredential(request.headers.get('Authorization')))) {
     throw new Error('Synthetic request boundary rejected')
   }
+  if (request.headers.get('Authorization') === `Bearer ${conversationKey}-500`) return new Response(null, { status: 401 })
   if (url.pathname === '/v1/ndr' && request.method === 'GET') {
     const awb = url.searchParams.get('awb')
     if (awb?.startsWith('cmd-conv-')) {
@@ -50,9 +51,13 @@ export async function syntheticCommands(storage: DurableObjectStorage, request: 
   const state: Shipment = storage.kv.get<Shipment>(`provider:${awb}`) ??
     { awb, status: awb === 'cmd-unknown' ? 'UNKNOWN_STATUS' : 'NDR', payment_mode: awb.includes('already-prepaid') ? 'prepaid' : 'cod', opted_out: awb.includes('prior-opt-out'), next_attempt: null, timeline: [] }
   if (request.method === 'GET' && !op) {
+    if (awb === 'cmd-conv-eval-unknown') return new Response(null, { status: 404 })
     if (awb.startsWith('cmd-conv-')) {
       const counter = `reads:${awb}`
       storage.kv.put(counter, (storage.kv.get<number>(counter) ?? 0) + 1)
+      if (awb === 'cmd-conv-eval-rate-limit' && storage.kv.get<number>(counter) === 3) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '2' } })
+      }
       if (awb.includes('upper-cod') && state.payment_mode === 'cod') return Response.json({ ...state, payment_mode: 'COD' })
       if (awb.includes('unknown-mode')) return Response.json({ ...state, payment_mode: 'SYNTHETIC_UNKNOWN' })
       if (awb.includes('provider-reads-fail') && state.timeline.length) return new Response(null, { status: 401 })

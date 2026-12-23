@@ -59,3 +59,7 @@ Codex replayed the 37 novel synthetic cases through the existing interpreter wit
 ## Phase 02C deterministic orchestration
 
 The conversation orchestrator invokes the existing interpreter with a trusted expected field, current proposal category when applicable, language preference, NDR reason category and reference time. It uses local, typed clarification whenever meaning or a required field is unresolved. Protected address fields are handled on the server and remain outside model inputs. Proposal selection, confirmation, provider access and rendering remain deterministic. No model adapter was configured or invoked. Phase 02B's P2 fixed-frame capability limitation and December 24 model-integration gate remain open.
+
+## Phase 02D evaluator
+
+The evaluator adapts HTTP requests to the existing deterministic conversation orchestrator. Model schemas, privacy screening and mutation authority are unchanged. The adapter interprets affirmative syntax locally for transport safeguards and adds a proposal-specific code only where exact retry context is unavailable. No hosted inference was used.

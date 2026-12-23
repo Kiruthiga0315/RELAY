@@ -69,3 +69,7 @@ The limitation does not block deterministic Phase 02C orchestration. Final AI in
 The [Phase 02C review](phase-02c-review.md) maps C01–C72 to the actual verification, including separate entries for appointment, address, payment mode, refusal, consent, language, reminders, concurrency and migration. The [Phase 02D handoff](phase-02d-handoff.md) preserves the exact registered evaluator contracts. Phase 02B's deferred AI utility gate still applies.
 
 Phase 02C.1 closes C36 for durable explicit voice preference capture. The synthetic evidence covers separate text and structured permission, standalone refusal, later revocation, duplicate and concurrent input, and restart under the original deadline. It also verifies tenant, global STOP and ownership fences. The actual outbound voice bonus B1 remains outside this implementation. C28 and C58 retain the owner-accepted external payment-link limitation for synthetic evaluator integration. Repeated-NDR redesign stays with Phase 02F.
+
+## Phase 02D evaluator evidence
+
+The registered evaluator shapes are implemented behind the default-disabled gate with encrypted tenant credential binding, scoped conversation capabilities, exact proposal exposure checks and truthful provider response status. The [Phase 02D review](phase-02d-review.md) traces D01–D70 to local HTTP and regression evidence. Organizer evaluator execution, scoring and native or deployed connectivity remain unevaluated.
