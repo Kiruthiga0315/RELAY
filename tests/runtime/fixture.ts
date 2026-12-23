@@ -1,5 +1,5 @@
 import { verifyRecovery, resumeRecovery } from './conversation'
-import { commandKey, policyKey, extraKey, fenceKey, nextDate, syntheticCommands, fingerprint, conversationCredential, type SyntheticEntry } from './commands'
+import { commandKey, policyKey, extraKey, fenceKey, nextDate, syntheticCommands, fingerprint, conversationCredential, conversationKey, type SyntheticEntry } from './commands'
 import type { MutationInput } from '../../worker/tms/contracts'
 import healthApp from '../../worker/app'
 import { TenantCoordinator as Coordinator } from '../../worker/tenant/coordinator'
@@ -10,6 +10,10 @@ import { initializeSchema, schemaVersion } from '../../worker/tenant/schema'
 import { sqliteRateBudget, rateLimit } from '../../worker/tms/rate-limit'
 import { tmsOrigin } from '../../worker/tms/contracts'
 import { openEvaluatorHandle } from '../../worker/evaluator/handle'
+import { openCustomerAuthorization, sealCustomerAuthorization } from '../../worker/customer/authorization'
+import { cookieName } from '../../worker/customer/contract'
+import { keyFor, type Session } from '../../worker/customer/state'
+import { locales, type Locale } from '../../worker/conversation/contracts'
 
 interface TestEnv extends Omit<TenantEnv, 'TENANTS'> {
   TENANTS: DurableObjectNamespace<TenantCoordinator>
@@ -19,6 +23,7 @@ interface TestEnv extends Omit<TenantEnv, 'TENANTS'> {
   RELAY_RUNTIME_TESTS?: string
   RELAY_RUNTIME_TOKEN?: string
   EVAL_ENABLED?: string
+  CUSTOMER_ENABLED?: string
 }
 
 const credentialA = 'synthetic-relay-runtime-credential-alpha'
@@ -46,10 +51,14 @@ async function reject(operation: () => unknown, expected: string) {
 // fixed synthetic observations and never accept SQL or arbitrary object identifiers.
 export class TenantCoordinator extends Coordinator {
   private upstreamCalls = 0
+  private fixtureClock: { value?: number }
 
   constructor(ctx: DurableObjectState, env: TestEnv) {
+    const clock: { value?: number } = {}
     super(ctx, env, async (input, init) => this.fakeUpstream(input, init),
-      env.RELAY_RUNTIME_NATIVE === '1' ? undefined : async (input, init) => syntheticCommands(this.ctx.storage, new Request(input, init)))
+      env.RELAY_RUNTIME_NATIVE === '1' ? undefined : async (input, init) => syntheticCommands(this.ctx.storage, new Request(input, init)),
+      undefined, () => clock.value ?? Date.now())
+    this.fixtureClock = clock
   }
 
   recoveryWindow(awb: string) {
@@ -57,12 +66,51 @@ export class TenantCoordinator extends Coordinator {
   }
 
   verifyExactCaseCutoff() {
-    for (const [label, offset] of [['before', 1], ['exact', 0], ['after', -1]] as const) {
-      const awb = `cmd-cutoff-${label}`
-      this.createCase(`cutoff-${label}`, awb)
-      this.setRecoveryDeadline(awb, Date.now() + offset)
-      check(this.updateWorkflow(`cutoff-${label}`, 0, 'COLLECTING').applied === (offset > 0), `case cutoff ${label}`)
+    const fixed = Date.now()
+    this.fixtureClock.value = fixed
+    try {
+      for (let i = 0; i < 24; i++) {
+        for (const [label, offset] of [['before', 1], ['exact', 0], ['after', -1]] as const) {
+          const awb = `cmd-cutoff-${label}-${i}`
+          this.createCase(awb, awb)
+          this.setRecoveryDeadline(awb, fixed + offset)
+          check(this.updateWorkflow(awb, 0, 'COLLECTING').applied === (offset > 0), `case cutoff ${label}`)
+        }
+      }
+    } finally {
+      this.fixtureClock.value = undefined
     }
+  }
+
+  async prepareCustomer(awb: string, locale: Locale, expired: boolean) {
+    check(this.env.CUSTOMER_ENABLED === 'true' && this.env.TMS_MUTATIONS_ENABLED !== 'true', 'synthetic customer transport')
+    check(/^cmd-conv-customer-[a-z0-9-]{1,45}$/u.test(awb), 'synthetic customer shipment')
+    const opened = await this.startRecovery(awb, locale)
+    check(opened.ok && this.ctx.id.name, 'synthetic customer admission')
+    const id = opened.conversation.id
+    const prior = this.ctx.storage.kv.get<Session>(keyFor(id))
+    const session = prior ?? { id: crypto.randomUUID(), viewId: crypto.randomUUID(), shipment: awb, locale, inputIds: [], offered: {},
+      expiresAt: expired ? Date.now() - 1 : opened.conversation.deadline + 420_000 }
+    this.ctx.storage.kv.put(keyFor(id), session)
+    return sealCustomerAuthorization(this.env.TENANT_ENCRYPTION_KEY, {
+      tenant: this.ctx.id.name, id, session: session.id, expiresAt: session.expiresAt,
+    })
+  }
+
+  async customerFixture(id: string, action: string) {
+    const current = this.getCase(id)
+    check(current?.awb.startsWith('cmd-conv-customer-'), 'synthetic customer test action')
+    if (action === 'takeover') await this.takeOverRecovery(id, current.version)
+    if (action === 'cooldown') this.delayOutbound(3800)
+    if (action === 'restart-cooldown') this.delayOutbound(8000)
+    if (action === 'expire' || action === 'remind') {
+      await this.setRecoveryTimer(id, current.awb, action === 'expire' ? 'expiry' : 'reminder')
+      await this.alarm()
+    }
+    const view = await this.getRecovery(id)
+    check(view.ok, 'synthetic customer fixture snapshot')
+    return { ...this.recoveryEvidence(current.awb, id), command: view.conversation.command,
+      deadline: view.conversation.deadline, contact: view.conversation.contact, voice: view.conversation.voice }
   }
 
   setRecoveryDeadline(awb: string, deadline: number) {
@@ -1021,6 +1069,24 @@ export default {
     }
     try {
       switch (url.pathname) {
+        case '/__runtime/customer-bootstrap': {
+          const { awb, locale, tenant, expired } = await request.json<{ awb: string; locale: Locale; tenant: number; expired?: boolean }>()
+          check(env.CUSTOMER_ENABLED === 'true' && env.RELAY_RUNTIME_NATIVE !== '1' && env.TMS_MUTATIONS_ENABLED !== 'true' &&
+            /^[a-z0-9-]+$/u.test(awb) && locales.includes(locale) && Number.isInteger(tenant) && tenant >= 600 && tenant <= 699,
+          'isolated synthetic customer bootstrap')
+          const { stub } = await rateTenant(env, `${conversationKey}-${tenant}`)
+          const cookie = await stub.prepareCustomer(awb, locale, expired === true)
+          return new Response(null, { status: 204, headers: {
+            'Set-Cookie': `${cookieName}=${cookie}; Path=/; Secure; HttpOnly; SameSite=Strict`, 'Cache-Control': 'no-store',
+          } })
+        }
+        case '/__runtime/customer-state': {
+          const { action } = await request.json<{ action: string }>()
+          const value = request.headers.get('Cookie')?.startsWith(cookieName + '=') ? request.headers.get('Cookie')!.slice(cookieName.length + 1) : ''
+          const access = await openCustomerAuthorization(env.TENANT_ENCRYPTION_KEY, value)
+          check(access && env.CUSTOMER_ENABLED === 'true', 'synthetic customer control authorization')
+          return Response.json(await env.TENANTS.getByName(access.tenant).customerFixture(access.id, action))
+        }
         case '/__runtime/evaluator': {
           const { handle, operation } = await request.json<{handle: string; operation: string}>()
           const route = await openEvaluatorHandle(env.TENANT_ENCRYPTION_KEY, handle)

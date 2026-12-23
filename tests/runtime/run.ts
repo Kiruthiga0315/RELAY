@@ -8,6 +8,8 @@ import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { verifySandboxProbe } from './sandbox-test.ts'
 import { evaluatorDisabled, resumeEvaluator, verifyEvaluator } from './evaluator.ts'
+import { customerHttp, resumeCustomer, setupCustomer, verifyCustomer } from './customer.ts'
+import { openCustomerBrowser, verifyCustomerBrowser } from './customer-browser.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const root = await mkdtemp(join(tmpdir(), 'relay-runtime-'))
@@ -166,6 +168,62 @@ async function scanDirectory(directory: string) {
   }
 }
 
+async function runCustomer(directory: string, fixture: unknown, demo = false) {
+  await mkdir(directory)
+  await writeFile(join(directory, '.dev.vars'), [
+    'RELAY_RUNTIME_TESTS=1', 'RELAY_RUNTIME_TOKEN=' + token,
+    'TENANT_IDENTITY_KEY=' + identityKey, 'TENANT_ENCRYPTION_KEY=' + encryptionKey,
+    'CUSTOMER_ENABLED=true', 'EVAL_ENABLED=' + String(!demo), '',
+  ].join('\n'), { mode: 0o600 })
+  const worker = await start(directory, fixture, true)
+  let result: Awaited<ReturnType<typeof verifyCustomer>> | undefined
+  try {
+    if (demo) {
+      const name = process.argv[3] ?? 'schedule'
+      assert.ok(['schedule', 'address', 'payment', 'refusal', 'observed-only', 'no-effect-uncertain', 'voice'].includes(name))
+      const cookie = await setupCustomer(worker.url, token, 'demo-' + name, 660)
+      const chrome = await openCustomerBrowser(root, true)
+      try {
+        await chrome.cookie(worker.url, cookie)
+        await chrome.send('Page.navigate', { url: worker.url + '/' })
+        console.log('Synthetic RELAY customer workspace opened in an isolated Chrome window. Press Ctrl+C to finish.')
+        await Promise.race([chrome.exited, new Promise<void>((resolve) => process.once('SIGINT', () => resolve()))])
+      } finally {
+        await chrome.close()
+      }
+      return
+    }
+    if (!process.argv.includes('--browser-only')) {
+      result = await verifyCustomer(worker.url, token)
+      console.log('CUSTOMER_HTTP ' + JSON.stringify(result.evidence))
+    }
+    if (!result && process.env.RELAY_BROWSER_EVIDENCE) {
+      const browser = await verifyCustomerBrowser(worker.url, token, root, process.env.RELAY_BROWSER_EVIDENCE)
+      console.log('CUSTOMER_BROWSER ' + JSON.stringify(browser))
+    }
+  } finally {
+    await worker.stop(result !== undefined)
+  }
+  if (!result) return
+  await result.outstanding
+  const restarted = await start(directory, fixture, true)
+  try {
+    console.log('CUSTOMER_RESTART ' + JSON.stringify(await resumeCustomer(restarted.url, token, result.restart)))
+    if (process.env.RELAY_BROWSER_EVIDENCE) {
+      const browser = await verifyCustomerBrowser(restarted.url, token, root, process.env.RELAY_BROWSER_EVIDENCE)
+      console.log('CUSTOMER_BROWSER ' + JSON.stringify(browser))
+    }
+  } finally {
+    await restarted.stop()
+  }
+  for (const cookie of result.cookies) {
+    const capability = cookie.slice(cookie.indexOf('=') + 1)
+    assert.ok(logs.every((output) => !output.includes(capability)), 'Wrangler stdout includes a customer cookie')
+    assert.ok(!(await readFile(join(directory, 'wrangler.log'), 'utf8')).includes(capability), 'Wrangler log includes a customer cookie')
+  }
+  await scanDirectory(directory)
+}
+
 try {
   const source = JSON.parse(await readFile(join(repo, 'wrangler.jsonc'), 'utf8'))
   const config = {
@@ -174,6 +232,10 @@ try {
     main: join(repo, source.main),
     assets: { ...source.assets, directory: join(repo, 'dist') },
   }
+  const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
+  if (process.argv.some((item) => ['--customer-demo', '--customer-only', '--browser-only'].includes(item))) {
+    await runCustomer(join(root, 'customer'), fixture, process.argv.includes('--customer-demo'))
+  } else {
   const defaultWorker = await start(join(root, 'default'), config)
   try {
     assert.match(defaultWorker.output(), /env\.TENANTS.*TenantCoordinator/)
@@ -194,6 +256,7 @@ try {
     assert.equal(homepage.status, 200)
     assert.match(await homepage.text(), /id="root"/)
     await evaluatorDisabled(defaultWorker.url)
+    assert.equal((await customerHttp(defaultWorker.url, '')).status, 404)
   } finally {
     await defaultWorker.stop()
   }
@@ -205,7 +268,6 @@ try {
     'RELAY_RUNTIME_TESTS=1', 'RELAY_RUNTIME_TOKEN=' + token,
     'TENANT_IDENTITY_KEY=' + identityKey, 'TENANT_ENCRYPTION_KEY=' + encryptionKey, '',
   ].join('\n'), { mode: 0o600 })
-  const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
   // Materialize the exact previous Worker and test fixture, then open that
   // runtime's state with the current class and unchanged Wrangler migration.
   async function historicalFixture(label: string, checkpoint: string) {
@@ -487,6 +549,7 @@ try {
 
   await verifySandboxProbe(join(root, 'sandbox-probe'))
   console.log('Synthetic sandbox checked exact durable admission, scope, same-key replay and one-time consumption.')
+  await runCustomer(join(root, 'customer'), fixture)
 
   for (const output of logs) {
     for (const secret of sensitiveValues) assert.ok(!output.includes(secret), 'Runtime stdout contains a credential')
@@ -499,6 +562,7 @@ try {
   await scanDirectory(evaluatorDirectory)
   await scanDirectory(join(repo, 'dist'))
   console.log('All Wrangler sessions shut down. Targeted credential markers absent from runtime logs, SQLite state and browser assets.')
+  }
 } finally {
   await rm(root, { recursive: true, force: true })
 }

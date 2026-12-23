@@ -21,7 +21,7 @@ type Session = {
   reminder_at: number | null; close_at: number | null; escalation: string | null; unclear_count: number
 }
 type Draft = { action?: Action; date?: string; slot?: 'morning' | 'afternoon' | 'evening' }
-type StoredTurn = { message_id: string; locale: Locale; reply: Reply | 'suppressed' | null; proposal_id: string | null }
+type StoredTurn = { message_id: string; locale: Locale; reply: Reply | 'suppressed' | null; proposal_id: string | null; created_at?: number }
 type Binding = Parameters<CommandJournal['confirm']>[0]
 type ResultCode = 'INVALID' | 'NOT_FOUND' | 'INELIGIBLE' | 'PROVIDER_UNAVAILABLE' | 'BUSY' | 'STALE' | 'INTERLEAVED'
 type Ports = {
@@ -47,7 +47,8 @@ type View = ReturnType<typeof deny> | {
     optOut: { id: string; status: string } | null
     escalation: { reason: string; commandId: string | null } | null
   }
-  messages: { id: string; text: string }[]
+  messages: { id: string; text: string; at?: number; proposalId?: string }[]
+  customerDraft?: Draft
 }
 
 const reminderDelayMs = 120_000
@@ -104,12 +105,12 @@ export class ConversationOrchestrator {
     `, id, message, locale, reply, proposal, Date.now())
   }
 
-  private async view(id: string, turns: StoredTurn[]): Promise<View> {
+  private async view(id: string, turns: StoredTurn[], customer?: { locale: Locale; acknowledged: Set<string> }): Promise<View> {
     const state = this.session(id)
     const current = state && this.io.getCase(id)
     if (!state || !current) return deny('NOT_FOUND')
     const proposal = this.activeProposal(state, current)
-    const messages: { id: string; text: string }[] = []
+    const messages: { id: string; text: string; at?: number; proposalId?: string }[] = []
     const command = this.priorCommand(state)
     const optOut = this.sql.exec<{ id: string; status: string }>(
       "SELECT id,status FROM mutation_commands WHERE awb=? AND kind='optOut' AND logical_id=?",
@@ -117,16 +118,20 @@ export class ConversationOrchestrator {
     ).toArray()[0] ?? null
     const effectiveOwnership = this.owned(current.awb)
     const deadline = this.deadline(state.awb)
-    if (current.contact === 'ALLOWED' && !effectiveOwnership) {
+    if (current.contact === 'ALLOWED' && !effectiveOwnership || customer) {
       for (const turn of turns) {
         if (!turn.reply || turn.reply === 'suppressed') continue
+        if ((current.contact !== 'ALLOWED' || effectiveOwnership) &&
+            (!customer?.acknowledged.has(`${id}:${turn.message_id}`) || !['@open', '@reminder'].includes(turn.message_id))) continue
         if (state.escalation === 'ABUSE' && turn.reply !== 'abuse') continue
         if ((turn.reply === 'voiceAllowedText' || turn.reply === 'voiceAllowedChoice') &&
             (current.voice !== 'ALLOWED' || !activeWorkflows.has(current.workflow) || Date.now() >= deadline)) continue
         if (turn.message_id === '@reminder' && (Date.now() >= deadline || !activeWorkflows.has(current.workflow) ||
             this.sql.exec("SELECT 1 FROM recovery_turns WHERE conversation_id=? AND message_id NOT LIKE '@%' LIMIT 1", id).toArray().length)) continue
-        if (turn.message_id === '@open' && (Date.now() >= deadline || !activeWorkflows.has(current.workflow))) continue
-        let text = render(turn.locale, turn.reply)
+        if (turn.message_id === '@open' && !customer?.acknowledged.has(`${id}:${turn.message_id}`) &&
+            (Date.now() >= deadline || !activeWorkflows.has(current.workflow))) continue
+        const locale = customer?.locale ?? turn.locale
+        let text = render(locale, turn.reply)
         if (turn.proposal_id && Object.values(proposalReplies).includes(turn.reply)) {
           if (!proposal || proposal.id !== turn.proposal_id) continue
           const request = await this.io.journal.present(id, proposal.id)
@@ -136,14 +141,17 @@ export class ConversationOrchestrator {
           }
           if (request.kind === 'reattempt') {
             const { date, slot: value } = JSON.parse(request.body) as { date: string; slot: NonNullable<Draft['slot']> }
-            text += ` ${date} · ${slotLabel(turn.locale, value)}`
+            text += ` ${date} · ${slotLabel(locale, value)}`
           }
           if (request.kind === 'address') {
             const { line1, landmark, city, pincode } = JSON.parse(request.body) as Address
             text += ` ${line1}, ${landmark}, ${city}, ${pincode}`
           }
         }
-        messages.push({ id: `${id}:${turn.message_id}`, text })
+        messages.push({ id: `${id}:${turn.message_id}`, text, ...(customer ? {
+          at: turn.created_at,
+          ...(turn.proposal_id && Object.values(proposalReplies).includes(turn.reply) ? { proposalId: turn.proposal_id } : {}),
+        } : {}) })
       }
     }
     const escalation = state.escalation ?? (command && (
@@ -154,7 +162,7 @@ export class ConversationOrchestrator {
       contact: current.contact, voice: current.voice, ownership: effectiveOwnership ? 'human' as const : 'automation' as const,
       locale: state.locale, reason: state.reason, deadline, proposal, command, optOut,
       escalation: escalation ? { reason: escalation, commandId: command?.id ?? null } : null,
-    }, messages }
+    }, messages, ...(customer ? { customerDraft: readDraft(state) } : {}) }
   }
 
   async start(awb: string, locale: Locale = 'en') {
@@ -208,6 +216,32 @@ export class ConversationOrchestrator {
       locale: state.locale, proposal_id: null,
     })
     return this.view(id, records)
+  }
+
+  customerView(id: string, locale: Locale, acknowledged: Set<string>) {
+    const records = this.sql.exec<StoredTurn>(`
+      SELECT message_id,locale,reply,proposal_id,created_at FROM recovery_turns
+      WHERE conversation_id=? AND (message_id IN ('@open','@reminder') OR message_id LIKE 'customer:%')
+      ORDER BY created_at,rowid
+    `, id).toArray()
+    const state = this.session(id)
+    const command = state && this.priorCommand(state)
+    if (command) records.push({
+      message_id: `@command:${command.id}:${command.status}`, reply: commandReply(command.status, command.kind),
+      locale, proposal_id: null,
+      created_at: this.sql.exec<{ updated_at: number }>('SELECT updated_at FROM mutation_commands WHERE id=?', command.id).one().updated_at,
+    })
+    return this.view(id, records, { locale, acknowledged })
+  }
+
+  customerProposalMatches(id: string, proposal: string) {
+    const state = this.session(id)
+    const current = state && this.io.getCase(id)
+    return !!(state && current && this.activeProposal(state, current)?.id === proposal)
+  }
+
+  customerTurnCommitted(id: string, message: string) {
+    return !!this.stored(id, message)?.reply
   }
 
   private finishTurn(state: Session, turn: Turn, reply: Reply | null, draft: Draft,

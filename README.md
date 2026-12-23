@@ -94,3 +94,7 @@ A shared internal tenant Durable Object interface coordinates reason-specific re
 ## Phase 02D evaluator
 
 The registered evaluator endpoints use the shared conversation orchestrator. The checked-in configuration sets `EVAL_ENABLED=false`. Only a trusted exact `EVAL_ENABLED=true`, valid existing tenant identity and encryption configuration, and the appropriate separately controlled TMS transport can activate the complete flow. Local tests intercept the provider boundary. The [Phase 02D review](docs/phase-02d-review.md) records the exact JSON shapes and safeguards.
+
+### Synthetic customer workspace
+
+Run `npm run build`, then `npm run test:runtime -- --customer-demo schedule` to open an isolated local Chrome demo. The loopback fixture creates a synthetic session and shuts down with Ctrl+C. See the [customer-channel review](docs/phase-02e-review.md) and [launch and scenario guide](docs/phase-02f-handoff.md#launch-and-demonstrate).

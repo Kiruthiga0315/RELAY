@@ -16,8 +16,12 @@ import { tmsOrigin } from '../tms/contracts'
 import { validTmsCredential } from '../tms/transport'
 import { EvaluatorSession } from '../evaluator/session'
 import { sealEvaluatorHandle } from '../evaluator/handle'
+import { CustomerChannel } from '../customer/channel'
+import type { CustomerAuthorization } from '../customer/authorization'
+import type { CustomerTurn } from '../customer/contract'
 
 interface TenantSettings {
+  CUSTOMER_ENABLED?: string
   EVAL_ENABLED?: string
   TENANT_IDENTITY_KEY?: string
   TENANT_ENCRYPTION_KEY?: string
@@ -54,15 +58,18 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   #journal: CommandJournal
   #conversation: ConversationOrchestrator
   #evaluator: EvaluatorSession
+  #customer: CustomerChannel
+  #workflowClock: () => number
   #syntheticMutation: boolean
   #nativeMutation: boolean
   #sandbox?: SandboxMutationScope
 
   constructor(ctx: DurableObjectState, env: TenantSettings, sendTmsRequest: typeof fetch = fetch,
-    syntheticMutation?: typeof fetch, sandbox?: SandboxMutationScope) {
+    syntheticMutation?: typeof fetch, sandbox?: SandboxMutationScope, workflowClock = Date.now) {
     super(ctx, env)
     if (syntheticMutation && sandbox) throw new Error('Conflicting command transport modes')
     this.#sendTmsRequest = sendTmsRequest
+    this.#workflowClock = workflowClock
     initializeSchema(ctx.storage)
     this.#syntheticMutation = syntheticMutation !== undefined
     this.#sandbox = sandbox
@@ -130,6 +137,33 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
       now: Date.now,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     })
+    this.#customer = new CustomerChannel({
+      storage: ctx.storage,
+      tenant: () => ctx.id.name,
+      scope: (id) => this.getCase(id) ?? undefined,
+      proposalMatches: (id, proposal) => this.#conversation.customerProposalMatches(id, proposal),
+      project: (id, locale, acknowledged) => this.#conversation.customerView(id, locale, acknowledged),
+      turn: (input) => this.processRecoveryTurn(input),
+      committed: (id, message) => this.#conversation.customerTurnCommitted(id, message),
+      identityKey: env.TENANT_IDENTITY_KEY,
+      encryptionKey: env.TENANT_ENCRYPTION_KEY,
+    })
+  }
+
+  readCustomer(auth: CustomerAuthorization) {
+    return this.env.CUSTOMER_ENABLED === 'true' ? this.#customer.read(auth) : { ok: false as const, code: 'UNAUTHORIZED' }
+  }
+
+  turnCustomer(auth: CustomerAuthorization, scope: string | undefined, input: CustomerTurn) {
+    return this.env.CUSTOMER_ENABLED === 'true' ? this.#customer.submit(auth, scope, input) : { ok: false as const, code: 'UNAUTHORIZED' }
+  }
+
+  ackCustomer(auth: CustomerAuthorization, scope: string | undefined, ids: string[]) {
+    return this.env.CUSTOMER_ENABLED === 'true' ? this.#customer.accept(auth, scope, ids) : { ok: false as const, code: 'UNAUTHORIZED' }
+  }
+
+  localeCustomer(auth: CustomerAuthorization, scope: string | undefined, locale: Locale) {
+    return this.env.CUSTOMER_ENABLED === 'true' ? this.#customer.language(auth, scope, locale) : { ok: false as const, code: 'UNAUTHORIZED' }
   }
 
   startEvaluation(awb: string) {
@@ -290,7 +324,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
       if (!current || !canTransition(current.workflow, workflow)) return { applied: false as const }
       const owned = this.#sql.exec("SELECT 1 FROM conversations WHERE awb=? AND workflow='HUMAN_OWNED' LIMIT 1", current.awb).toArray().length
       const deadline = this.#sql.exec<{ deadline: number }>('SELECT deadline FROM recovery_windows WHERE awb=?', current.awb).toArray()[0]?.deadline ?? 0
-      if (owned || (['CONTACTED', 'COLLECTING'].includes(workflow) && (current.contact !== 'ALLOWED' || Date.now() >= deadline))) {
+      if (owned || (['CONTACTED', 'COLLECTING'].includes(workflow) && (current.contact !== 'ALLOWED' || this.#workflowClock() >= deadline))) {
         return { applied: false as const }
       }
       const updated = this.#sql.exec<{ version: number }>(`
