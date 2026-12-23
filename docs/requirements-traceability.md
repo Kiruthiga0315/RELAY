@@ -53,3 +53,13 @@ The foundation supports M2 and the initial controlled M4 reattempt with independ
 | Phase 02A A5/A6 | Day 02 handoff, explicit owner phase mandate | First admission 420,000 ms cutoff, persistent migration, reservation/cooldown checks at actual egress and bounded reconciliation | See acceptance evidence in [Phase 02A review](phase-02a-review.md). |
 
 The owner approved ACKNOWLEDGE_AND_RETAIN_LOCK as the conservative disposition and AUTHORIZE_LOCK_RELEASE only with exact operator authority, reliable shipment-specific trusted evidence and atomic audit. This does not promote OBSERVED or authorize a mutation. See [command lifecycle](command-lifecycle.md#phase-02a-native-readiness-and-operator-resolution). M1, M3, evaluator endpoints, full ops, messaging, model integration and voice remain later work.
+
+## Phase 02B interpreter foundation
+
+M3 now has an offline candidate interface with bounded EN, HI, Hinglish and TA interpretation, typed trusted context, IST date/slot validation, and explicit ambiguity and fallback. M6 receives synthetic evidence for protected STOP, refusal, polarity, safe masking and model containment. Customer conversation, reminders, evaluator hooks, hosted model benchmarking, pilot outcomes and live effects remain later work. Interpretability and coverage are measured separately from command authorization. See the [Phase 02B acceptance matrix](phase-02b-review.md#acceptance-matrix) and [Phase 02C handoff](phase-02c-handoff.md).
+
+## Phase 02B AI utility follow-up
+
+M3 hosted semantic utility remains an open **P2** capability limitation. On 37 novel synthetic paraphrases, 20 returned locally and 17 were privacy-gated, including one correct clarification and 16 structurally unreachable intent misses. The instrumented synthetic adapter received zero calls. Intent was 21/37 at both baseline and architectural upper bound. Date expression and slot were each 9/13 at both baseline and upper bound. Actual hosted model accuracy remains **NOT EVALUATED**.
+
+The limitation does not block deterministic Phase 02C orchestration. Final AI integration acceptance requires the [December 24 evaluation and privacy gate](phase-02c-handoff.md#deferred-december-24-model-integration-gate) to demonstrate incremental model utility while preserving the existing M6 safeguards.

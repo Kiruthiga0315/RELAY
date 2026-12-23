@@ -47,3 +47,11 @@ Fresh-context Codex reviewers independently inspected source and tests for autho
 ## Phase 02A integration readiness
 
 Codex checked the approved commit and digest, original TMS and client requirements, Day 01 evidence, and installed engineering skills. The owner explicitly approved the two audited OBSERVED dispositions. Codex added focused normalization, deadline and egress regressions; implemented the guarded native path, migration and internal resolution; and exercised synthetic Worker paths. A fresh-context read-only Codex reviewer independently reproduced stale evidence release, concurrent review ordering, stale preflight/PIN egress and a cutoff evaluation-order defect. These were corrected and independently retested. No private data was sent to a hosted model or external reviewer. No live TMS, deployment, paid service, Git commit or push occurred. See [review](phase-02a-review.md) for exact verification and acceptance evidence.
+
+## Phase 02B semantic interpretation
+
+Codex implemented and tested the local semantic interpreter, model-boundary masking, fixed input frames, strict candidate schema, one bounded repair and fallbacks. A separate read-only Codex reviewer independently reproduced and checked corrections for privacy and semantic defects using synthetic inputs. The evaluation records local seed/novel paraphrase results separately from synthetic adapter conformance. No hosted inference, downloaded weights, live TMS or private pilot input was used. See the [Phase 02B review](phase-02b-review.md).
+
+## Phase 02B targeted AI utility review
+
+Codex replayed the 37 novel synthetic cases through the existing interpreter with an instrumented synthetic adapter. Twenty cases returned locally and 17 privacy-gated cases included one correct clarification and 16 structurally unreachable intent misses. The adapter received zero calls. The baseline and architectural upper bounds were identical for intent (21/37), date expression (9/13) and slot (9/13). Actual hosted model accuracy remains **NOT EVALUATED**. The open P2 limitation and the deferred integration gate are recorded in the [Phase 02B review](phase-02b-review.md#owner-acceptance-and-targeted-ai-utility-addendum) and [Phase 02C handoff](phase-02c-handoff.md#deferred-december-24-model-integration-gate).

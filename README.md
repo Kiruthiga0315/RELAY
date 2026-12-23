@@ -82,3 +82,7 @@ The ordinary coordinator can use native HTTPS fetch when `TMS_MUTATIONS_ENABLED=
 Schema v5 retains the original journal and adds a shipment admission deadline, a separate bounded reconciliation cutoff and audited operator resolution. OBSERVED remains historical unattributed evidence. A signed, tenant-scoped internal operator grant can acknowledge it and retain the lock, or explicitly release the lock after a current independent review. `OPS_RESOLUTION_KEY` is a distinct server-side 32-byte signing secret. No resolution route is public. STOP, takeover, the seven-minute cutoff and fresh confirmation continue to gate ordinary mutations.
 
 See [Phase 02A review](docs/phase-02a-review.md) and [Phase 02B handoff](docs/phase-02b-handoff.md) for measured evidence and limitations.
+
+## Phase 02B semantic candidates
+
+The internal interpreter recognizes bounded English, Hindi, Hinglish and Tamil patterns, validates dates and slots in IST, and returns a typed candidate or a structured request for clarification. An optional adapter receives fixed semantic phrases plus enum context and current-turn placeholder IDs. The default path is local. Hosted inference, model quality and native deployed connectivity are unevaluated. The [Phase 02B review](docs/phase-02b-review.md) reports synthetic results and the [Phase 02C handoff](docs/phase-02c-handoff.md) defines the internal interface.
