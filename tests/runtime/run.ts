@@ -11,6 +11,7 @@ import { evaluatorDisabled, resumeEvaluator, verifyEvaluator } from './evaluator
 import { customerHttp, resumeCustomer, setupCustomer, verifyCustomer } from './customer.ts'
 import { openCustomerBrowser, verifyCustomerBrowser } from './customer-browser.ts'
 import { verifySharedRecovery } from './integration.ts'
+import { verifyNativeRunner } from './native-verification.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const root = await mkdtemp(join(tmpdir(), 'relay-runtime-'))
@@ -245,7 +246,9 @@ try {
     assets: { ...source.assets, directory: join(repo, 'dist') },
   }
   const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
-  if (process.argv.some((item) => ['--customer-demo', '--customer-only', '--browser-only', '--shared-only'].includes(item))) {
+  if (process.argv.includes('--native-verification-only')) {
+    console.log('NATIVE_VERIFICATION ' + JSON.stringify(await verifyNativeRunner(join(root, 'native-verification'))))
+  } else if (process.argv.some((item) => ['--customer-demo', '--customer-only', '--browser-only', '--shared-only'].includes(item))) {
     await runCustomer(join(root, 'customer'), fixture, process.argv.includes('--customer-demo'))
   } else {
   const defaultWorker = await start(join(root, 'default'), config)
@@ -562,6 +565,7 @@ try {
   await verifySandboxProbe(join(root, 'sandbox-probe'))
   console.log('Synthetic sandbox checked exact durable admission, scope, same-key replay and one-time consumption.')
   await runCustomer(join(root, 'customer'), fixture)
+  console.log('NATIVE_VERIFICATION ' + JSON.stringify(await verifyNativeRunner(join(root, 'native-verification'))))
 
   for (const output of logs) {
     for (const secret of sensitiveValues) assert.ok(!output.includes(secret), 'Runtime stdout contains a credential')
