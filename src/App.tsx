@@ -115,8 +115,8 @@ export default function App() {
   const followOn = allowed && current?.status === 'verified_resolved' && current.command?.action === 'address'
   const canChoose = allowed && (!current?.command || followOn || current.status === 'collecting' || current.status === 'awaiting_confirmation')
   const pendingProvider = !!(current?.command && waiting.has(current.command.status))
-  const pollActive = !!current && !current.owned && current.contact === 'ALLOWED' &&
-    (pendingProvider || (!current.readOnly && !['verified_resolved', 'closed_refusal', 'closed_abuse', 'needs_human'].includes(current.status)))
+  // An already-dispatched command can still settle through read-back after STOP or takeover.
+  const pollActive = pendingProvider || (allowed && !['verified_resolved', 'closed_refusal', 'closed_abuse', 'needs_human'].includes(current.status))
   const activePane = pane === 'options' && current?.draft.date && !current.proposal && canChoose && !current.command ? 'schedule' : pane
   const proposal = current?.proposal && current.messages.find((item) => item.direction === 'agent' && item.proposalId === current.proposal?.id)
   const canRetry = retry && allowed && !current?.messages.some(({ id }) => id === retry.messageId) &&

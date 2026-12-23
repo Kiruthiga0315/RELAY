@@ -113,6 +113,12 @@ export class TenantCoordinator extends Coordinator {
       deadline: view.conversation.deadline, contact: view.conversation.contact, voice: view.conversation.voice }
   }
 
+  rejectedCredentialState() {
+    const bound = this.sql.exec<{ count: number }>('SELECT count(*) AS count FROM tenant').one().count
+    const recoveries = this.sql.exec<{ count: number }>('SELECT count(*) AS count FROM recovery_conversations').one().count
+    return { bound, recoveries }
+  }
+
   setRecoveryDeadline(awb: string, deadline: number) {
     this.sql.exec('UPDATE recovery_windows SET admitted_at=?,deadline=? WHERE awb=?', deadline - 420_000, deadline, awb)
   }
@@ -1069,6 +1075,16 @@ export default {
     }
     try {
       switch (url.pathname) {
+        case '/__runtime/rejected-evaluator-credentials': {
+          check(env.EVAL_ENABLED === 'true' && env.RELAY_RUNTIME_NATIVE !== '1' && env.TMS_MUTATIONS_ENABLED !== 'true',
+            'isolated synthetic rejection observation')
+          const states = await Promise.all([450, 451, 452].map(async (suffix) => {
+            const identity = await tenantIdentity(env.TENANT_IDENTITY_KEY, `${conversationKey}-${suffix}`)
+            return env.TENANTS.getByName(identity).rejectedCredentialState()
+          }))
+          return Response.json({ tenantBindings: states.reduce((n, state) => n + state.bound, 0),
+            recoveryRows: states.reduce((n, state) => n + state.recoveries, 0) })
+        }
         case '/__runtime/customer-bootstrap': {
           const { awb, locale, tenant, expired } = await request.json<{ awb: string; locale: Locale; tenant: number; expired?: boolean }>()
           check(env.CUSTOMER_ENABLED === 'true' && env.RELAY_RUNTIME_NATIVE !== '1' && env.TMS_MUTATIONS_ENABLED !== 'true' &&

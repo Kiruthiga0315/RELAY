@@ -23,7 +23,9 @@ export async function syntheticCommands(storage: DurableObjectStorage, request: 
       !([commandKey, policyKey, extraKey, fenceKey].some((key) => request.headers.get('Authorization') === `Bearer ${key}`) || conversationCredential(request.headers.get('Authorization')))) {
     throw new Error('Synthetic request boundary rejected')
   }
-  if (request.headers.get('Authorization') === `Bearer ${conversationKey}-500`) return new Response(null, { status: 401 })
+  if (['450', '451', '452', '500'].some((tenant) => request.headers.get('Authorization') === `Bearer ${conversationKey}-${tenant}`)) {
+    return new Response(null, { status: 401 })
+  }
   if (url.pathname === '/v1/ndr' && request.method === 'GET') {
     const awb = url.searchParams.get('awb')
     if (awb?.startsWith('cmd-conv-')) {
@@ -31,7 +33,12 @@ export async function syntheticCommands(storage: DurableObjectStorage, request: 
       storage.kv.put(counter, (storage.kv.get<number>(counter) ?? 0) + 1)
       const reason_code = awb.includes('address') ? 'ADDRESS_ISSUE' : awb.includes('payment') ? 'COD_NOT_READY'
         : awb.includes('refusal') ? 'CUSTOMER_REFUSED' : awb.includes('unmapped') ? 'SYNTHETIC_UNKNOWN' : 'CUSTOMER_NOT_REACHABLE'
-      return Response.json({ data: [{ awb, ndr_id: `ndr:${awb}`, reason_code }], next_page: null })
+      const event = { awb, ndr_id: `ndr:${awb}`, reason_code }
+      const page = Number(url.searchParams.get('page'))
+      if (awb.endsWith('shared-ndr-paged')) return Response.json({ data: [event], next_page: page === 1 ? 2 : null })
+      if (awb.endsWith('shared-ndr-incomplete')) return Response.json({ data: [event], next_page: page + 1 })
+      if (awb.endsWith('shared-ndr-distinct')) return Response.json({ data: [event, { ...event, ndr_id: `another:${awb}` }], next_page: null })
+      return Response.json({ data: [event], next_page: null })
     }
     return Response.json({ data: [
       { ndr_id: 'conflicting-ndr', awb: 'cmd-quarantined' },

@@ -10,6 +10,7 @@ import { verifySandboxProbe } from './sandbox-test.ts'
 import { evaluatorDisabled, resumeEvaluator, verifyEvaluator } from './evaluator.ts'
 import { customerHttp, resumeCustomer, setupCustomer, verifyCustomer } from './customer.ts'
 import { openCustomerBrowser, verifyCustomerBrowser } from './customer-browser.ts'
+import { verifySharedRecovery } from './integration.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const root = await mkdtemp(join(tmpdir(), 'relay-runtime-'))
@@ -177,6 +178,7 @@ async function runCustomer(directory: string, fixture: unknown, demo = false) {
   ].join('\n'), { mode: 0o600 })
   const worker = await start(directory, fixture, true)
   let result: Awaited<ReturnType<typeof verifyCustomer>> | undefined
+  let shared: Awaited<ReturnType<typeof verifySharedRecovery>> | undefined
   try {
     if (demo) {
       const name = process.argv[3] ?? 'schedule'
@@ -194,8 +196,12 @@ async function runCustomer(directory: string, fixture: unknown, demo = false) {
       return
     }
     if (!process.argv.includes('--browser-only')) {
-      result = await verifyCustomer(worker.url, token)
-      console.log('CUSTOMER_HTTP ' + JSON.stringify(result.evidence))
+      shared = await verifySharedRecovery(worker.url, token)
+      console.log('SHARED_RECOVERY ' + JSON.stringify({ scenarios: shared.evidence, timing: shared.timing }))
+      if (!process.argv.includes('--shared-only')) {
+        result = await verifyCustomer(worker.url, token)
+        console.log('CUSTOMER_HTTP ' + JSON.stringify(result.evidence))
+      }
     }
     if (!result && process.env.RELAY_BROWSER_EVIDENCE) {
       const browser = await verifyCustomerBrowser(worker.url, token, root, process.env.RELAY_BROWSER_EVIDENCE)
@@ -203,6 +209,12 @@ async function runCustomer(directory: string, fixture: unknown, demo = false) {
     }
   } finally {
     await worker.stop(result !== undefined)
+  }
+  if (shared) {
+    const localLog = await readFile(join(directory, 'wrangler.log'), 'utf8')
+    for (const value of [...shared.handles, ...shared.cookies.map((cookie) => cookie.slice(cookie.indexOf('=') + 1))]) {
+      assert.ok(!localLog.includes(value) && logs.every((output) => !output.includes(value)), 'Shared runtime emitted an authorization capability')
+    }
   }
   if (!result) return
   await result.outstanding
@@ -233,7 +245,7 @@ try {
     assets: { ...source.assets, directory: join(repo, 'dist') },
   }
   const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
-  if (process.argv.some((item) => ['--customer-demo', '--customer-only', '--browser-only'].includes(item))) {
+  if (process.argv.some((item) => ['--customer-demo', '--customer-only', '--browser-only', '--shared-only'].includes(item))) {
     await runCustomer(join(root, 'customer'), fixture, process.argv.includes('--customer-demo'))
   } else {
   const defaultWorker = await start(join(root, 'default'), config)

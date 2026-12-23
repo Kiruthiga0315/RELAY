@@ -305,12 +305,64 @@ export async function verifyCustomerBrowser(base: string, token: string, root: s
     assert.equal((await control()).posts.length, 0)
     await shot('12-mobile-takeover')
 
+    for (const [fixture, expected, tenant, screenshot] of [
+      ['ui-observed-only', 'could not attribute the change', 651, '13-observed'],
+      ['ui-no-effect-uncertain', 'provider outcome is uncertain', 652, '14-uncertain'],
+    ] as const) {
+      await size(1024, 768)
+      await open(fixture, tenant)
+      await button('Reschedule delivery')
+      await click('.date-choice')
+      await button('Morning')
+      await button('Confirm request')
+      await wait(hasText(expected), fixture + ' shows exact journal status')
+      assert.equal(await evaluate(exists('.status-tile.verified')), false)
+      assert.equal(await evaluate(exists('.confirm-card')), false)
+      assert.equal((await control()).posts.length, 1)
+      await shot(screenshot)
+    }
+
+    await size(390, 844)
+    await open('ui-stale-confirmation', 653)
+    await button('Reschedule delivery')
+    await click('.date-choice')
+    await button('Morning')
+    await wait(exists('.confirm-card'), 'old customer confirmation available')
+    const old = (await customerHttp(base, session)).data
+    const changed = await customerHttp(base, session, 'turn', { messageId: crypto.randomUUID(),
+      expectedRevision: old.revision, input: { kind: 'slot', value: 'evening' } })
+    assert.equal(changed.status, 200)
+    assert.notEqual(changed.data.proposal?.id, old.proposal?.id)
+    await button('Confirm request')
+    await wait(hasText('conversation changed') + ' && ' + hasText('evening'), 'stale browser confirmation rejected and replaced')
+    assert.equal((await control()).posts.length, 0)
+    await shot('15-stale-confirmation')
+
+    await open('ui-takeover-timeout', 654)
+    await button('Reschedule delivery')
+    await click('.date-choice')
+    await button('Morning')
+    await button('Confirm request')
+    await until(async () => {
+      const state = await control()
+      if (state.command?.status === 'DISPATCHING' && state.posts.length === 1) return true
+    }, 'one in-flight provider POST')
+    await control('takeover')
+    await send('Page.reload')
+    await wait(hasText('Human assistance') + ' && ' + hasText('Request processing'), 'takeover retains pending command label')
+    await wait(hasText('Human assistance') + ' && ' + hasText('Provider verified request'), 'protected command automatically refreshes after read-back')
+    assert.equal(await evaluate(exists('.composer')), false)
+    assert.equal(await evaluate(exists('.confirm-card')), false)
+    assert.equal((await control()).posts.length, 1)
+    await shot('16-protected-readback')
+
     const external = page.requests.filter((url) => !url.startsWith(base + '/') && url !== 'about:')
     assert.deepEqual(external, [], 'no external browser requests')
     return { ...evidence, screenshots: shots, viewports: sizes, keyboardSkipAndDialog: true, accessibleAddressErrors: true,
       focusOutline: 'solid', reducedMotion: true, enlargedText: true, locale: ['en', 'hi', 'hinglish', 'ta'], inertRendering: true, onlyOpaquePendingIdStored: true,
       noExternalBrowserRequests: true, refreshContinuity: true, slowNetworkLoading: true, networkFailureAndManualRetry: true, staleCookieSafety: true,
-      workflows: ['reattempt', 'address', 'payment', 'refusal', 'voice', 'STOP'], requests: page.requests.length }
+      protectedOutcomeRefresh: true,
+      workflows: ['reattempt', 'address', 'payment', 'refusal', 'voice', 'STOP', 'pending', 'OBSERVED', 'uncertain', 'takeover', 'stale confirmation'], requests: page.requests.length }
   } finally {
     await page.close()
   }
