@@ -43,7 +43,7 @@ function cancelBody(response: Response) {
   void response.body?.cancel().catch(() => {})
 }
 
-async function boundedJson(response: Response, signal: AbortSignal) {
+export async function boundedJson(response: Response, signal: AbortSignal) {
   if (!response.body || Number(response.headers.get('content-length')) > bodyLimit) {
     cancelBody(response)
     throw new Error('Invalid response body')
@@ -72,7 +72,7 @@ async function boundedJson(response: Response, signal: AbortSignal) {
   }
 }
 
-function abortable<T>(signal: AbortSignal, operation: () => Promise<T>) {
+export function abortable<T>(signal: AbortSignal, operation: () => Promise<T>) {
   return new Promise<T>((resolve, reject) => {
     if (signal.aborted) { reject(signal.reason); return }
     const abort = () => reject(signal.reason)

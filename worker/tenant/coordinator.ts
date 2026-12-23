@@ -19,6 +19,7 @@ import { sealEvaluatorHandle } from '../evaluator/handle'
 import { CustomerChannel } from '../customer/channel'
 import type { CustomerAuthorization } from '../customer/authorization'
 import type { CustomerTurn } from '../customer/contract'
+import type { SyntheticWriteGuard } from '../commands/synthetic-write'
 
 interface TenantSettings {
   CUSTOMER_ENABLED?: string
@@ -63,22 +64,25 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   #syntheticMutation: boolean
   #nativeMutation: boolean
   #sandbox?: SandboxMutationScope
+  #writeGuard?: SyntheticWriteGuard
 
   constructor(ctx: DurableObjectState, env: TenantSettings, sendTmsRequest: typeof fetch = fetch,
-    syntheticMutation?: typeof fetch, sandbox?: SandboxMutationScope, workflowClock = Date.now) {
+    syntheticMutation?: typeof fetch, sandbox?: SandboxMutationScope, workflowClock = Date.now, writeGuard?: SyntheticWriteGuard) {
     super(ctx, env)
     if (syntheticMutation && sandbox) throw new Error('Conflicting command transport modes')
+    if (writeGuard && (syntheticMutation || sandbox)) throw new Error('Conflicting command transport modes')
     this.#sendTmsRequest = sendTmsRequest
     this.#workflowClock = workflowClock
     initializeSchema(ctx.storage)
     this.#syntheticMutation = syntheticMutation !== undefined
     this.#sandbox = sandbox
-    this.#nativeMutation = !sandbox && !syntheticMutation && env.TMS_MUTATIONS_ENABLED === 'true' &&
+    this.#writeGuard = writeGuard
+    this.#nativeMutation = !writeGuard && !sandbox && !syntheticMutation && env.TMS_MUTATIONS_ENABLED === 'true' &&
       (!env.TMS_BASE_URL || env.TMS_BASE_URL === tmsOrigin || env.TMS_BASE_URL === `${tmsOrigin}/`)
     this.#journal = new CommandJournal({
       storage: ctx.storage, tenant: () => ctx.id.name ??
         this.#sql.exec<{ identity: string }>('SELECT identity FROM tenant WHERE id=1').toArray()[0]?.identity,
-      secret: env.TENANT_ENCRYPTION_KEY, syntheticMutation, sandbox,
+      secret: env.TENANT_ENCRYPTION_KEY, syntheticMutation, sandbox, writeGuard,
       nativeMutation: this.#nativeMutation ? sendTmsRequest : undefined,
       shipment: async (awb, deadline, admit) => {
         const access = await this.#tenantTmsClient('shipment')
@@ -93,7 +97,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
       schedule: (work) => ctx.blockConcurrencyWhile(async () => {
         const due = Date.now() + batchPauseMs
         const alarm = await ctx.storage.getAlarm()
-        if ((this.#syntheticMutation || this.#sandbox || this.#nativeMutation) && (alarm === null || alarm > due)) await ctx.storage.setAlarm(due)
+        if ((this.#syntheticMutation || this.#sandbox || this.#nativeMutation || this.#writeGuard) && (alarm === null || alarm > due)) await ctx.storage.setAlarm(due)
         return work()
       }),
     })
@@ -105,6 +109,17 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
       updateWorkflow: (id, version, workflow) => this.updateWorkflow(id, version, workflow),
       journal: this.#journal,
       admit: async (awb) => {
+        if (writeGuard) {
+          const credential = await this.#credential()
+          if (!credential) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+          const gate = { deadline: Date.now() + 6_000, current: () => !this.#sql.exec(`
+            SELECT 1 FROM shipments WHERE awb=? AND contact='SUPPRESSED'
+            UNION ALL SELECT 1 FROM conversations WHERE awb=? AND workflow='HUMAN_OWNED'`, awb, awb).toArray().length }
+          const shipment = await writeGuard.shipment('admission', awb, credential, gate)
+          const ndr = shipment && await writeGuard.ndr(awb, credential, gate)
+          if (!ndr || this.recordNdrIdentities([ndr]).length) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+          return { ok: true, reason: ndr.reason_code }
+        }
         const access = await this.#tenantTmsClient('shipment')
         if (!access.ok) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
         const shipment = await access.client.getShipment(awb)
@@ -143,11 +158,14 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
       scope: (id) => this.getCase(id) ?? undefined,
       proposalMatches: (id, proposal) => this.#conversation.customerProposalMatches(id, proposal),
       project: (id, locale, acknowledged) => this.#conversation.customerView(id, locale, acknowledged),
-      turn: (input) => this.processRecoveryTurn(input),
+      turn: (input) => writeGuard ? this.#conversation.turn(input) : this.processRecoveryTurn(input),
       committed: (id, message) => this.#conversation.customerTurnCommitted(id, message),
       identityKey: env.TENANT_IDENTITY_KEY,
       encryptionKey: env.TENANT_ENCRYPTION_KEY,
     })
+    // An interrupted alarm may leave a charged write with only its journal lease.
+    // Restore its wake-up from SQLite when the same isolated audience resumes.
+    if (writeGuard?.pair()) void ctx.blockConcurrencyWhile(() => this.armNext())
   }
 
   readCustomer(auth: CustomerAuthorization) {
@@ -183,6 +201,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
 
   processRecoveryTurn(turn: Turn) {
     this.requireTenant()
+    if (this.#writeGuard) return Promise.resolve({ ok: false as const, code: 'INELIGIBLE' as const })
     return this.#conversation.turn(turn)
   }
 
@@ -237,6 +256,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   }
 
   async #tenantTmsClient(operation: ReadOperation) {
+    if (this.#writeGuard) return failure(operation, 'CONFIGURATION_ERROR')
     try {
       const credential = await this.#credential()
       if (!credential) return failure(operation, 'AUTHENTICATION_FAILED')
@@ -340,10 +360,12 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   }
 
   proposeAction(id: string, version: number, action: MutationInput) {
+    if (this.#writeGuard) return { ok: false as const, code: 'CUSTOMER_FLOW_REQUIRED' }
     return this.#journal.propose(id, version, action)
   }
 
   confirmAction(binding: Parameters<CommandJournal['confirm']>[0]) {
+    if (this.#writeGuard) return { ok: false as const, code: 'CUSTOMER_FLOW_REQUIRED' }
     return this.#journal.confirm(binding)
   }
 
@@ -419,12 +441,15 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         UNION ALL SELECT MIN(lease_until) FROM jobs WHERE status = 'running'
       )
     `).one()
-    const command = this.#syntheticMutation || this.#sandbox || this.#nativeMutation ? this.#sql.exec<{ due: number | null }>(`
+    const commandId = this.#writeGuard?.pair()?.id ?? null
+    const command = this.#syntheticMutation || this.#sandbox || this.#nativeMutation || commandId ? this.#sql.exec<{ due: number | null }>(`
       SELECT MIN(due) AS due FROM (
         SELECT MIN(next_at) AS due FROM mutation_commands WHERE (? IS NULL OR (awb=? AND kind='reattempt'))
+          AND (? IS NULL OR id=?)
         UNION ALL SELECT MIN(next_at) FROM optout_intents WHERE ?
       )
-    `, this.#sandbox?.request.awb ?? null, this.#sandbox?.request.awb ?? null, Number(this.#syntheticMutation || this.#nativeMutation)).one().due : null
+    `, this.#sandbox?.request.awb ?? null, this.#sandbox?.request.awb ?? null, commandId, commandId,
+      Number(this.#syntheticMutation || this.#nativeMutation)).one().due : null
     const next = Math.min(wake_at ?? Infinity, command ?? Infinity, this.#conversation.nextWake() ?? Infinity)
     if (!Number.isFinite(next)) await this.ctx.storage.deleteAlarm()
     else await this.ctx.storage.setAlarm(Math.max(next, Date.now() + batchPauseMs))

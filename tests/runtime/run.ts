@@ -12,6 +12,7 @@ import { customerHttp, resumeCustomer, setupCustomer, verifyCustomer } from './c
 import { openCustomerBrowser, verifyCustomerBrowser } from './customer-browser.ts'
 import { verifySharedRecovery } from './integration.ts'
 import { verifyNativeRunner } from './native-verification.ts'
+import { verifySyntheticWrite } from './synthetic-write.ts'
 import { verifyNativeActivation } from './native-activation.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
@@ -247,7 +248,9 @@ try {
     assets: { ...source.assets, directory: join(repo, 'dist') },
   }
   const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
-  if (process.argv.includes('--native-verification-only')) {
+  if (process.argv.includes('--synthetic-write-only')) {
+    console.log('SYNTHETIC_WRITE ' + JSON.stringify(await verifySyntheticWrite(join(root, 'synthetic-write'))))
+  } else if (process.argv.includes('--native-verification-only')) {
     console.log('NATIVE_VERIFICATION ' + JSON.stringify(await verifyNativeRunner(join(root, 'native-verification'))))
   } else if (process.argv.includes('--native-activation-only')) {
     console.log('NATIVE_ACTIVATION ' + JSON.stringify(await verifyNativeActivation(join(root, 'native-activation'))))
@@ -570,6 +573,8 @@ try {
   await runCustomer(join(root, 'customer'), fixture)
   console.log('NATIVE_VERIFICATION ' + JSON.stringify(await verifyNativeRunner(join(root, 'native-verification'))))
   console.log('NATIVE_ACTIVATION ' + JSON.stringify(await verifyNativeActivation(join(root, 'native-activation'))))
+
+  console.log('SYNTHETIC_WRITE ' + JSON.stringify(await verifySyntheticWrite(join(root, 'synthetic-write'))))
 
   for (const output of logs) {
     for (const secret of sensitiveValues) assert.ok(!output.includes(secret), 'Runtime stdout contains a credential')
