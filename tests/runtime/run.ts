@@ -21,6 +21,7 @@ const rawMarkers = [
   'synthetic-relay-runtime-policy-key',
   'synthetic-relay-runtime-extra-key',
   'synthetic-relay-runtime-fence-key',
+  'synthetic-relay-runtime-conversation-key',
   'SYNTHETIC-PRIVATE-ADDRESS',
 ]
 const token = randomBytes(32).toString('hex')
@@ -159,7 +160,7 @@ try {
     assert.equal(unknown.status, 404)
     assert.doesNotMatch(await unknown.text(), /<!doctype html/i)
     assert.equal((await fetch(defaultWorker.url + '/api/tms')).status, 404)
-    for (const path of ['/api/tms', '/api/commands', '/api/authorize', '/__runtime/commands']) {
+    for (const path of ['/api/tms', '/api/commands', '/api/authorize', '/api/conversation', '/__runtime/commands', '/__runtime/conversation']) {
       assert.equal((await fetch(defaultWorker.url + path, { method: 'POST' })).status, 404)
     }
     assert.equal((await fetch(defaultWorker.url + '/__runtime/prepare', {
@@ -182,12 +183,11 @@ try {
   const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
   // Materialize the exact previous Worker and test fixture, then open that
   // runtime's state with the current class and unchanged Wrangler migration.
-  async function historicalFixture(label: string, checkpoint: string, tms = false, commands = false) {
+  async function historicalFixture(label: string, checkpoint: string) {
     const legacy = join(root, label)
-    const files = ['tests/runtime/fixture.ts', 'worker/app.ts', ...['coordinator', 'credentials', 'identity', 'schema']
-      .map((name) => `worker/tenant/${name}.ts`)]
-    if (tms) files.push(...['client', 'contracts', 'errors', 'rate-limit', 'transport'].map((name) => `worker/tms/${name}.ts`))
-    if (commands) files.push('tests/runtime/commands.ts', ...['journal', 'mutation', 'policy'].map((name) => `worker/commands/${name}.ts`))
+    const files = execFileSync('git', ['ls-tree', '-r', '--name-only', checkpoint, '--', 'worker', 'tests/runtime'], {
+      cwd: repo, encoding: 'utf8',
+    }).trim().split('\n').filter((file) => file.endsWith('.ts'))
     for (const file of files) {
       const output = join(legacy, file)
       await mkdir(dirname(output), { recursive: true })
@@ -198,7 +198,7 @@ try {
   }
 
   const v1 = await historicalFixture('legacy-v1', '82a28c7e366ecefcfdb90d4d1c9c06404729362a')
-  const v2 = await historicalFixture('legacy-v2', '89144f7b3f20847d8dd8c65a7dd401481d31e508', true)
+  const v2 = await historicalFixture('legacy-v2', '89144f7b3f20847d8dd8c65a7dd401481d31e508')
   const first = await start(fixtureDirectory, v1)
   let before: Snapshot
   try {
@@ -270,7 +270,7 @@ try {
     const after = await request<RateEvidence>(rateRestart.url, '/__runtime/rate-restart')
     assert.deepEqual(after, rateBefore)
     const migrated = await request<Snapshot>(rateRestart.url, '/__runtime/snapshot')
-    assert.equal(migrated.inspection.version, 5)
+    assert.equal(migrated.inspection.version, 6)
     assert.deepEqual(migrated.state, before.state)
     assert.deepEqual(migrated.followUp, before.followUp)
     assert.equal(migrated.inspection.jobs.length, 13)
@@ -320,8 +320,9 @@ try {
   const migrationDirectory = join(root, 'populated-migration')
   await mkdir(migrationDirectory, { recursive: true })
   await writeFile(join(migrationDirectory, '.dev.vars'), await readFile(join(fixtureDirectory, '.dev.vars')), { mode: 0o600 })
-  const legacyV3 = await historicalFixture('legacy-v3', '7dcdb349f229275b3f34954becb212fcf80eb4e4', true, true)
-  const legacyV4 = await historicalFixture('legacy-v4', 'a29cb7ac2c6d17dbf4402d6d9c85f3c35d7a982d', true, true)
+  const legacyV3 = await historicalFixture('legacy-v3', '7dcdb349f229275b3f34954becb212fcf80eb4e4')
+  const legacyV4 = await historicalFixture('legacy-v4', 'a29cb7ac2c6d17dbf4402d6d9c85f3c35d7a982d')
+  const legacyV5 = await historicalFixture('legacy-v5', '8f9e8e69dac0c7a5b5b7895879522d41b67611b8')
   const populatedV3 = await start(migrationDirectory, legacyV3)
   let migratedCommand: CommandBefore | undefined
   try {
@@ -344,7 +345,7 @@ try {
   } finally {
     await migratedV4.stop()
   }
-  const migratedV5 = await start(migrationDirectory, fixture)
+  const migratedV5 = await start(migrationDirectory, legacyV5)
   try {
     const restored = await request<{ status: { attempts: number; evidence: string }; digest: string; history: unknown[] }>(
       migratedV5.url, '/__runtime/command-abrupt-restart?id=' + encodeURIComponent(migratedCommand.id))
@@ -356,6 +357,52 @@ try {
     console.log('Populated v4 to v5 migration preserved command encryption, authorization/projection versions, OBSERVED lock, and rollback on injected migration failure.')
   } finally {
     await migratedV5.stop()
+  }
+  const migratedV6 = await start(migrationDirectory, fixture)
+  try {
+    const restored = await request<{ status: { attempts: number; evidence: string }; digest: string; history: unknown[] }>(
+      migratedV6.url, '/__runtime/command-abrupt-restart?id=' + encodeURIComponent(migratedCommand.id))
+    assert.equal(restored.status.evidence, 'ATTRIBUTED')
+    assert.equal(restored.status.attempts, 1)
+    assert.equal(restored.digest, migratedCommand.digest)
+    assert.deepEqual(restored.history, migratedCommand.history)
+    assert.deepEqual(await request(migratedV6.url, '/__runtime/migration-observed'), { ok: true })
+    console.log('Populated v5 to v6 migration preserved encrypted command bytes and keyed evidence and rolled back an injected v6 schema collision.')
+  } finally {
+    await migratedV6.stop()
+  }
+
+  const conversationDirectory = join(root, 'conversation')
+  await mkdir(conversationDirectory)
+  await writeFile(join(conversationDirectory, '.dev.vars'), await readFile(join(fixtureDirectory, '.dev.vars')), { mode: 0o600 })
+  const conversation = await start(conversationDirectory, fixture)
+  let recovery: {
+    scenarios: unknown[]; restartId: string; restartDeadline: number
+    reminderId: string; commandConversationId: string; commandId: string; commandDigest: string
+    voiceCases: unknown[]; voiceAllowedId: string; voiceRevokedId: string
+  }
+  try {
+    await request(conversation.url, '/__runtime/conversation', false)
+    recovery = await request(conversation.url, '/__runtime/conversation')
+    assert.equal(recovery.scenarios.length, 35)
+    assert.equal(recovery.voiceCases.length, 10)
+    console.log('RECOVERY_EVIDENCE ' + JSON.stringify(recovery.scenarios))
+    console.log('VOICE_CONSENT_EVIDENCE ' + JSON.stringify(recovery.voiceCases))
+  } finally {
+    await conversation.stop()
+  }
+  const conversationRestart = await start(conversationDirectory, fixture)
+  try {
+    const params = new URLSearchParams({ id: recovery.restartId, reminder: recovery.reminderId,
+      command: recovery.commandConversationId, commandId: recovery.commandId, digest: recovery.commandDigest,
+      voiceAllowed: recovery.voiceAllowedId, voiceRevoked: recovery.voiceRevokedId })
+    assert.deepEqual(await request(conversationRestart.url, '/__runtime/conversation-resume?' + params), {
+      deadline: recovery.restartDeadline, proposal: 'reattempt', reminderVerified: true, commandVerified: true, voiceConsentRestartVerified: true,
+    })
+    console.log('Conversation restart preserved the deadline and collected date, reconstructed the exact prompt and logical ID, delivered one logical reminder and reconciled a seeded interrupted command with one POST total.')
+    console.log('Voice permission and revocation survived restart. Replayed and stale permission could not restore revoked consent.')
+  } finally {
+    await conversationRestart.stop()
   }
 
   const nativeDirectory = join(root, 'native')
@@ -391,6 +438,7 @@ try {
   await scanDirectory(fixtureDirectory)
   await scanDirectory(nativeDirectory)
   await scanDirectory(migrationDirectory)
+  await scanDirectory(conversationDirectory)
   await scanDirectory(join(repo, 'dist'))
   console.log('All Wrangler sessions shut down. Targeted credential markers absent from runtime logs, SQLite state and browser assets.')
 } finally {

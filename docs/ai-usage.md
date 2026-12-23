@@ -55,3 +55,7 @@ Codex implemented and tested the local semantic interpreter, model-boundary mask
 ## Phase 02B targeted AI utility review
 
 Codex replayed the 37 novel synthetic cases through the existing interpreter with an instrumented synthetic adapter. Twenty cases returned locally and 17 privacy-gated cases included one correct clarification and 16 structurally unreachable intent misses. The adapter received zero calls. The baseline and architectural upper bounds were identical for intent (21/37), date expression (9/13) and slot (9/13). Actual hosted model accuracy remains **NOT EVALUATED**. The open P2 limitation and the deferred integration gate are recorded in the [Phase 02B review](phase-02b-review.md#owner-acceptance-and-targeted-ai-utility-addendum) and [Phase 02C handoff](phase-02c-handoff.md#deferred-december-24-model-integration-gate).
+
+## Phase 02C deterministic orchestration
+
+The conversation orchestrator invokes the existing interpreter with a trusted expected field, current proposal category when applicable, language preference, NDR reason category and reference time. It uses local, typed clarification whenever meaning or a required field is unresolved. Protected address fields are handled on the server and remain outside model inputs. Proposal selection, confirmation, provider access and rendering remain deterministic. No model adapter was configured or invoked. Phase 02B's P2 fixed-frame capability limitation and December 24 model-integration gate remain open.

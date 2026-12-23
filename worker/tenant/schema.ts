@@ -1,7 +1,7 @@
 import { workflows } from '../commands/policy'
 export type { Workflow } from '../commands/policy'
 
-export const schemaVersion = 5
+export const schemaVersion = 6
 export const recoveryWindowMs = 7 * 60_000
 
 export function initializeSchema(storage: DurableObjectStorage) {
@@ -10,7 +10,7 @@ export function initializeSchema(storage: DurableObjectStorage) {
     sql.exec('CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)')
     const current = sql.exec<{ version: number }>('SELECT version FROM schema_version WHERE id = 1').toArray()[0]
     if (current?.version === schemaVersion) return
-    if (current && current.version !== 1 && current.version !== 2 && current.version !== 3 && current.version !== 4) {
+    if (current && current.version !== 1 && current.version !== 2 && current.version !== 3 && current.version !== 4 && current.version !== 5) {
       throw new Error('Unsupported tenant schema version')
     }
 
@@ -125,7 +125,7 @@ export function initializeSchema(storage: DurableObjectStorage) {
         FROM conversations c JOIN shipments s ON s.awb=c.awb WHERE c.id=mutation_commands.conversation_id
       );
     `)
-    sql.exec(`
+    if (!current || current.version < 5) sql.exec(`
       CREATE TABLE recovery_windows (
         awb TEXT PRIMARY KEY REFERENCES shipments(awb),
         admitted_at INTEGER NOT NULL,
@@ -156,6 +156,35 @@ export function initializeSchema(storage: DurableObjectStorage) {
         WHEN NEW.lock_released=1 AND (OLD.lock_released=1 OR NEW.status<>'OBSERVED' OR NOT EXISTS (
           SELECT 1 FROM observed_resolutions WHERE command_id=NEW.id AND disposition='AUTHORIZE_LOCK_RELEASE'))
         BEGIN SELECT RAISE(ABORT, 'Observed release requires audit'); END;
+    `)
+    sql.exec(`
+      CREATE TABLE recovery_conversations (
+        id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id),
+        awb TEXT NOT NULL UNIQUE REFERENCES shipments(awb),
+        reason TEXT NOT NULL,
+        locale TEXT NOT NULL,
+        script TEXT NOT NULL DEFAULT 'unknown',
+        revision INTEGER NOT NULL DEFAULT 0,
+        draft TEXT NOT NULL DEFAULT '{}',
+        proposal_id TEXT REFERENCES action_proposals(id),
+        command_id TEXT REFERENCES mutation_commands(id),
+        reminder_at INTEGER,
+        close_at INTEGER,
+        escalation TEXT,
+        unclear_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX recovery_reminders_due ON recovery_conversations(reminder_at) WHERE reminder_at IS NOT NULL;
+      CREATE INDEX recovery_closures_due ON recovery_conversations(close_at) WHERE close_at IS NOT NULL;
+      CREATE TABLE recovery_turns (
+        conversation_id TEXT NOT NULL REFERENCES recovery_conversations(id),
+        message_id TEXT NOT NULL,
+        locale TEXT NOT NULL,
+        reply TEXT,
+        proposal_id TEXT REFERENCES action_proposals(id),
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(conversation_id,message_id)
+      );
     `)
     sql.exec('UPDATE schema_version SET version = ? WHERE id = 1', schemaVersion)
   })

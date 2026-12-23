@@ -63,3 +63,9 @@ M3 now has an offline candidate interface with bounded EN, HI, Hinglish and TA i
 M3 hosted semantic utility remains an open **P2** capability limitation. On 37 novel synthetic paraphrases, 20 returned locally and 17 were privacy-gated, including one correct clarification and 16 structurally unreachable intent misses. The instrumented synthetic adapter received zero calls. Intent was 21/37 at both baseline and architectural upper bound. Date expression and slot were each 9/13 at both baseline and upper bound. Actual hosted model accuracy remains **NOT EVALUATED**.
 
 The limitation does not block deterministic Phase 02C orchestration. Final AI integration acceptance requires the [December 24 evaluation and privacy gate](phase-02c-handoff.md#deferred-december-24-model-integration-gate) to demonstrate incremental model utility while preserving the existing M6 safeguards.
+
+## Phase 02C workflow evidence
+
+The [Phase 02C review](phase-02c-review.md) maps C01–C72 to the actual verification, including separate entries for appointment, address, payment mode, refusal, consent, language, reminders, concurrency and migration. The [Phase 02D handoff](phase-02d-handoff.md) preserves the exact registered evaluator contracts. Phase 02B's deferred AI utility gate still applies.
+
+Phase 02C.1 closes C36 for durable explicit voice preference capture. The synthetic evidence covers separate text and structured permission, standalone refusal, later revocation, duplicate and concurrent input, and restart under the original deadline. It also verifies tenant, global STOP and ownership fences. The actual outbound voice bonus B1 remains outside this implementation. C28 and C58 retain the owner-accepted external payment-link limitation for synthetic evaluator integration. Repeated-NDR redesign stays with Phase 02F.

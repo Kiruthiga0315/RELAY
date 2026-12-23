@@ -86,3 +86,7 @@ See [Phase 02A review](docs/phase-02a-review.md) and [Phase 02B handoff](docs/ph
 ## Phase 02B semantic candidates
 
 The internal interpreter recognizes bounded English, Hindi, Hinglish and Tamil patterns, validates dates and slots in IST, and returns a typed candidate or a structured request for clarification. An optional adapter receives fixed semantic phrases plus enum context and current-turn placeholder IDs. The default path is local. Hosted inference, model quality and native deployed connectivity are unevaluated. The [Phase 02B review](docs/phase-02b-review.md) reports synthetic results and the [Phase 02C handoff](docs/phase-02c-handoff.md) defines the internal interface.
+
+## Phase 02C conversation orchestration
+
+A shared internal tenant Durable Object interface coordinates reason-specific recovery, exact confirmation, STOP, reminders, human takeover and truthful command outcomes. English, Hindi, Hinglish and Tamil responses come from local templates. The [Phase 02C review](docs/phase-02c-review.md) records the synthetic evidence and remaining gates. The [Phase 02D handoff](docs/phase-02d-handoff.md) specifies the server-only interface and registered evaluator shapes.

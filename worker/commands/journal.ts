@@ -128,7 +128,8 @@ export class CommandJournal {
     return Date.now() < cutoff
   }
 
-  async propose(conversationId: string, expected: number, input: MutationInput) {
+  async propose(conversationId: string, expected: number, input: MutationInput,
+    accepted?: (binding: Confirmation) => void) {
     const ready = prepareMutation(input)
     const current = this.local(conversationId)
     if (!ready.ok || !current || ready.value.kind === 'optOut' || ready.value.awb !== current.awb ||
@@ -144,13 +145,19 @@ export class CommandJournal {
         !this.humanOwned(current.awb) && !this.ordinaryConflict(current.awb) && !this.quarantined(current.awb)
     }
     const shipment = await this.io.shipment(current.awb, deadline, admit)
-    if (!shipment.ok || !eligible(request, shipment.value, Date.now())) return deny('SHIPMENT_EVIDENCE_REQUIRED')
+    if (!shipment.ok) return deny('SHIPMENT_EVIDENCE_REQUIRED')
+    if (request.kind === 'paymentMode' && shipment.value.awb === current.awb &&
+        shipment.value.status === 'NDR' && shipment.value.opted_out === false && shipment.value.payment_mode === 'prepaid') {
+      return deny('ALREADY_PREPAID')
+    }
+    if (!eligible(request, shipment.value, Date.now())) return deny('SHIPMENT_EVIDENCE_REQUIRED')
     const ownership = { awb: current.awb, status: shipment.value.status, optedOut: shipment.value.opted_out, at: Date.now() }
     let pin: ProposalBody['pin'] = null
     if (request.kind === 'address') {
       const value = JSON.parse(request.body).pincode as string
       const pinEvidence = await this.io.pincode(value, deadline, admit)
-      if (!pinEvidence.ok || !pinEvidence.value.valid || !pinEvidence.value.serviceable) return deny('SERVICEABILITY_REQUIRED')
+      if (!pinEvidence.ok) return { ...deny('SERVICEABILITY_REQUIRED'), pinFailure: 'unavailable' as const }
+      if (!pinEvidence.value.valid || !pinEvidence.value.serviceable) return { ...deny('SERVICEABILITY_REQUIRED'), pinFailure: 'unserviceable' as const }
       pin = { value, at: Date.now() }
     }
     const id = crypto.randomUUID()
@@ -171,11 +178,13 @@ export class CommandJournal {
       `, id, conversationId, current.awb, request.kind, revision, created, Math.min(created + ttl, deadline), envelope)
       this.sql.exec("UPDATE conversations SET workflow='AWAITING_CONFIRMATION',version=? WHERE id=?", revision, conversationId)
       this.event('proposal_created', conversationId)
-      return { ok: true as const, binding: { tenant: this.io.tenant()!, conversationId, awb: current.awb, proposalId: id, revision } }
+      const binding = { tenant: this.io.tenant()!, conversationId, awb: current.awb, proposalId: id, revision }
+      accepted?.(binding)
+      return { ok: true as const, binding }
     })
   }
 
-  async confirm(binding: Confirmation) {
+  async confirm(binding: Confirmation, accepted?: (commandId: string) => void) {
     if (!this.io.nativeMutation && !this.io.syntheticMutation && !this.io.sandbox) return deny('MUTATION_TRANSPORT_DISABLED')
     const proposal = this.proposal(binding.proposalId)
     if (!proposal || binding.tenant !== this.io.tenant() || proposal.awb !== binding.awb ||
@@ -226,6 +235,7 @@ export class CommandJournal {
       this.sql.exec("UPDATE action_proposals SET status='CONSUMED' WHERE id=?", proposal.id)
       this.sql.exec("UPDATE conversations SET workflow='COMMITTING',version=? WHERE id=?", version, current.id)
       this.event('confirmation_accepted', current.id)
+      accepted?.(id)
       return { ok: true as const, commandId: id }
     }))
   }
@@ -240,7 +250,23 @@ export class CommandJournal {
     this.event('command_admitted', current.id)
   }
 
-  async stop(id: string) {
+  async present(conversationId: string, proposalId: string) {
+    const active = () => {
+      const proposal = this.proposal(proposalId)
+      const local = this.local(conversationId)
+      return proposal && local && proposal.conversation_id === local.id && proposal.awb === local.awb &&
+        proposal.status === 'ACTIVE' && proposal.revision === local.version && proposal.expires_at > Date.now() &&
+        local.workflow === 'AWAITING_CONFIRMATION' && local.contact === 'ALLOWED' && !this.humanOwned(local.awb) ? proposal : null
+    }
+    const proposal = active()
+    if (!proposal) return null
+    try {
+      const data = await this.open<ProposalBody>(`relay:proposal:${proposal.id}`, proposal.envelope)
+      return active()?.envelope === proposal.envelope ? data.request : null
+    } catch { return null }
+  }
+
+  async stop(id: string, suppressed?: () => void) {
     return this.io.schedule(() => this.tx(() => {
       const current = this.local(id)
       if (!current) return deny('UNKNOWN_CONVERSATION')
@@ -265,6 +291,7 @@ export class CommandJournal {
           current.awb, id, Date.now(),
         )
       }
+      suppressed?.()
       return { ok: true as const }
     }))
   }
@@ -519,7 +546,7 @@ export class CommandJournal {
       if (!result) return
       this.event(`command_${status.toLowerCase()}`, command.conversation_id)
       const workflows: Record<string, Workflow> = {
-        VERIFIED: 'VERIFIED_RESOLVED', RESPONSE_UNVERIFIED: 'WRITE_UNCERTAIN',
+        VERIFIED: command.kind === 'rto' ? 'CLOSED_REFUSAL' : 'VERIFIED_RESOLVED', RESPONSE_UNVERIFIED: 'WRITE_UNCERTAIN',
         WRITE_UNCERTAIN: 'WRITE_UNCERTAIN', NEEDS_HUMAN: 'NEEDS_HUMAN', OBSERVED: 'NEEDS_HUMAN',
         CANCELLED_BEFORE_DISPATCH: 'NEEDS_HUMAN',
       }

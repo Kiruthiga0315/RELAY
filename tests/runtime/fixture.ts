@@ -1,4 +1,5 @@
-import { commandKey, policyKey, extraKey, fenceKey, nextDate, syntheticCommands, fingerprint, type SyntheticEntry } from './commands'
+import { verifyRecovery, resumeRecovery } from './conversation'
+import { commandKey, policyKey, extraKey, fenceKey, nextDate, syntheticCommands, fingerprint, conversationCredential, type SyntheticEntry } from './commands'
 import type { MutationInput } from '../../worker/tms/contracts'
 import healthApp from '../../worker/app'
 import { TenantCoordinator as Coordinator } from '../../worker/tenant/coordinator'
@@ -117,7 +118,7 @@ export class TenantCoordinator extends Coordinator {
       check(error instanceof Error && /duplicate column|already exists/i.test(error.message), 'v5 migration rollback')
     }
     check(this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version === before, 'v5 version restored')
-    this.sql.exec('SELECT awb FROM recovery_windows')
+    this.sql.exec('SELECT awb FROM recovery_windows').toArray()
   }
 
   private get sql() {
@@ -127,7 +128,8 @@ export class TenantCoordinator extends Coordinator {
   private async fakeUpstream(input: RequestInfo | URL, init?: RequestInit) {
     const request = new Request(input, init)
     const url = new URL(request.url)
-    if ([commandKey, policyKey, extraKey, fenceKey].some((credential) => request.headers.get('Authorization') === `Bearer ${credential}`)) {
+    if ([commandKey, policyKey, extraKey, fenceKey].some((credential) => request.headers.get('Authorization') === `Bearer ${credential}`) ||
+        conversationCredential(request.headers.get('Authorization'))) {
       return syntheticCommands(this.ctx.storage, request)
     }
     const expected = [rateA, rateB, rateC].map((credential) => `Bearer ${credential}`)
@@ -142,6 +144,67 @@ export class TenantCoordinator extends Coordinator {
       return new Response(null, { status: 429, headers: { 'Retry-After': '120' } })
     }
     return Response.json({ valid: true, serviceable: true })
+  }
+
+  recoveryEvidence(awb: string, id: string) {
+    const state = this.ctx.storage.kv.get<Record<string, unknown>>(`provider:${awb}`)
+    const turns = this.sql.exec<{ message_id: string; reply: string | null }>(
+      "SELECT message_id,reply FROM recovery_turns WHERE conversation_id=? AND message_id LIKE '@%' ORDER BY message_id", id,
+    ).toArray()
+    return { reads: this.ctx.storage.kv.get<number>(`reads:${awb}`) ?? 0,
+      ndrReads: this.ctx.storage.kv.get<number>(`ndr-reads:${awb}`) ?? 0,
+      pinReads: this.ctx.storage.kv.get<number>('conversation-pin-reads') ?? 0,
+      posts: this.commandHistory(awb).map(({ path, digest }) => ({ path, digest })), state: state?.status ?? null, turns }
+  }
+
+  voiceConsentEvidence(id: string) {
+    return this.sql.exec<{ message_id: string; reply: string; proposal_id: string | null; created_at: number }>(`
+      SELECT message_id,reply,proposal_id,created_at FROM recovery_turns
+      WHERE conversation_id=? AND reply IN ('voiceAllowedText','voiceAllowedChoice','voiceSuppressedText','voiceSuppressedChoice')
+      ORDER BY rowid
+    `, id).toArray()
+  }
+
+  async setRecoveryTimer(id: string, awb: string, purpose: 'reminder' | 'expiry', delay = 0) {
+    check(awb.startsWith('cmd-conv-'), 'synthetic recovery timer')
+    const now = Date.now()
+    if (purpose === 'expiry') {
+      this.setRecoveryDeadline(awb, now)
+      this.sql.exec('UPDATE recovery_conversations SET close_at=? WHERE id=? AND awb=?', now, id, awb)
+    } else {
+      this.sql.exec('UPDATE recovery_conversations SET reminder_at=? WHERE id=? AND awb=?', now + delay, id, awb)
+      if (delay > 0) await this.ctx.storage.setAlarm(now + delay)
+    }
+  }
+
+  runRecoveryAlarm() { return this.alarm() }
+
+  verifyV6Rollback() {
+    const rollback = new Error('Restore the pre-test schema')
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('DROP TABLE recovery_turns')
+        this.sql.exec('DROP TABLE recovery_conversations')
+        this.sql.exec('CREATE TABLE recovery_turns (collision INTEGER)')
+        this.sql.exec('UPDATE schema_version SET version=5 WHERE id=1')
+        let collided = false
+        try { initializeSchema(this.ctx.storage) }
+        catch (error) { collided = error instanceof Error && /already exists/i.test(error.message) }
+        check(collided, 'v6 injected late collision')
+        this.sql.exec('SELECT collision FROM recovery_turns').toArray()
+        let rolledBack = false
+        try { this.sql.exec('SELECT id FROM recovery_conversations') }
+        catch (error) { rolledBack = error instanceof Error && /no such table/i.test(error.message) }
+        check(this.sql.exec<{version: number}>('SELECT version FROM schema_version').one().version === 5 && rolledBack,
+          'failed v6 left the populated prior schema unchanged')
+        throw rollback
+      })
+    } catch (error) {
+      if (error !== rollback) throw error
+    }
+    this.sql.exec('SELECT id FROM recovery_conversations').toArray()
+    this.sql.exec('SELECT message_id FROM recovery_turns').toArray()
+    check(this.sql.exec<{version: number}>('SELECT version FROM schema_version').one().version === 6, 'v6 schema preserved')
   }
 
   commandHistory(awb: string) {
@@ -922,12 +985,17 @@ export default {
     try {
       switch (url.pathname) {
         case '/__runtime/prepare': return Response.json(await prepare(env))
+        case '/__runtime/conversation': return Response.json(await verifyRecovery((secret) => rateTenant(env, secret).then(({ stub }) => stub)))
+        case '/__runtime/conversation-resume': return Response.json(await resumeRecovery(
+          (secret) => rateTenant(env, secret).then(({ stub }) => stub), url.searchParams,
+        ))
         case '/__runtime/migration-observed': {
           const { stub } = await rateTenant(env, fenceKey)
           const audit = await stub.observedAudit('cmd-new-command')
           check(audit.command.status === 'OBSERVED' && audit.command.lock_released === 0 && audit.command.evidence === 'OBSERVED' &&
             audit.command.authorized_version > 0 && audit.command.workflow_version >= audit.command.authorized_version && audit.resolutions.length === 0,
           'populated v4 observed command and versions preserved')
+          await stub.verifyV6Rollback()
           await stub.verifyV5Rollback()
           await stub.assertEncryptedJournal()
           return Response.json({ ok: true })

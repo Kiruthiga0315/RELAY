@@ -1,3 +1,5 @@
+import { ConversationOrchestrator } from '../conversation/orchestrator'
+import type { Locale, Turn } from '../conversation/contracts'
 import { CommandJournal, type SandboxMutationScope } from '../commands/journal.js'
 import { canTransition } from '../commands/policy.js'
 import type { MutationInput, ReadResponses } from '../tms/contracts'
@@ -47,6 +49,7 @@ const batchPauseMs = 50
 export class TenantCoordinator extends DurableObject<TenantSettings> {
   #sendTmsRequest: typeof fetch
   #journal: CommandJournal
+  #conversation: ConversationOrchestrator
   #syntheticMutation: boolean
   #nativeMutation: boolean
   #sandbox?: SandboxMutationScope
@@ -83,6 +86,53 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         return work()
       }),
     })
+    this.#conversation = new ConversationOrchestrator({
+      storage: ctx.storage,
+      tenant: () => ctx.id.name ?? this.#sql.exec<{ identity: string }>('SELECT identity FROM tenant WHERE id=1').toArray()[0]?.identity,
+      getCase: (id) => this.getCase(id),
+      createCase: (id, awb) => this.createCase(id, awb),
+      updateWorkflow: (id, version, workflow) => this.updateWorkflow(id, version, workflow),
+      journal: this.#journal,
+      admit: async (awb) => {
+        const access = await this.#tenantTmsClient('shipment')
+        if (!access.ok) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+        const shipment = await access.client.getShipment(awb)
+        if (!shipment.ok) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+        if (shipment.value.awb !== awb || shipment.value.status !== 'NDR' || shipment.value.opted_out !== false) {
+          return { ok: false, code: 'INELIGIBLE' }
+        }
+        const ndr = await this.scanTmsNdr({ status: 'open', awb, maxPages: 3 })
+        if (!ndr.complete) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+        const matching = ndr.events.filter((event) => event.awb === awb)
+        if (matching.length !== 1 || ndr.conflicts?.includes(awb)) return { ok: false, code: 'INELIGIBLE' }
+        return { ok: true, reason: matching[0].reason_code }
+      },
+      wake: (at, commit) => ctx.blockConcurrencyWhile(async () => {
+        const existing = await ctx.storage.getAlarm()
+        if (existing === null || existing > at) await ctx.storage.setAlarm(Math.max(Date.now() + batchPauseMs, at))
+        return commit()
+      }),
+    })
+  }
+
+  startRecovery(awb: string, locale?: Locale) {
+    this.requireTenant()
+    return this.#conversation.start(awb, locale)
+  }
+
+  processRecoveryTurn(turn: Turn) {
+    this.requireTenant()
+    return this.#conversation.turn(turn)
+  }
+
+  getRecovery(id: string) {
+    this.requireTenant()
+    return this.#conversation.retrieve(id)
+  }
+
+  takeOverRecovery(id: string, workflowRevision: number) {
+    this.requireTenant()
+    return this.#conversation.takeOver(id, workflowRevision)
   }
 
   get #sql() {
@@ -314,8 +364,8 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         UNION ALL SELECT MIN(next_at) FROM optout_intents WHERE ?
       )
     `, this.#sandbox?.request.awb ?? null, this.#sandbox?.request.awb ?? null, Number(this.#syntheticMutation || this.#nativeMutation)).one().due : null
-    const next = wake_at === null ? command : command === null ? wake_at : Math.min(wake_at, command)
-    if (next === null) await this.ctx.storage.deleteAlarm()
+    const next = Math.min(wake_at ?? Infinity, command ?? Infinity, this.#conversation.nextWake() ?? Infinity)
+    if (!Number.isFinite(next)) await this.ctx.storage.deleteAlarm()
     else await this.ctx.storage.setAlarm(Math.max(next, Date.now() + batchPauseMs))
   }
 
@@ -350,6 +400,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
           this.#sql.exec("UPDATE jobs SET status = 'completed', lease_until = NULL, updated_at = ? WHERE id = ?", now, job.id)
         })
       }
+      this.#conversation.tick(now)
       await this.armNext()
     })
     try {
