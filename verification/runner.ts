@@ -2,15 +2,19 @@ import { createTmsClient } from '../worker/tms/client'
 import { tmsOrigin } from '../worker/tms/contracts'
 import { defaultLimit, sqliteRateBudget } from '../worker/tms/rate-limit'
 import { reservationValidityMs, type RateBudget } from '../worker/tms/transport'
-import { verificationLedger } from './ledger'
-import { manifestDigest, current, syntheticCredential, type Manifest, type Operation, type ReadOperation } from './manifest'
+import { projectNdrEvidence, projectShipmentEvidence } from './evidence'
+import { verificationLedger, type ReadObservation } from './ledger'
+import { manifestDigest, current, syntheticCredential, type VerificationManifest as Manifest, type Operation, type ReadOperation } from './manifest'
 
 type Ledger = ReturnType<typeof verificationLedger>
-type Intercept = (outbound: Request) => Promise<Response>
-type Hooks = {
+type ReadOutcome = { stop?: string; observation?: ReadObservation }
+export type FetchBoundary = (outbound: Request) => Promise<Response>
+export type BoundaryHooks = {
   now?: () => number
+  beforeSync?: () => void
   beforeInvoke?: () => void
   beforeConsumption?: () => void
+  beforeProjectionWrite?: () => void
   beforeRateConsumption?: () => void
   fixtureWire?: (request: Request) => Request
 }
@@ -26,20 +30,22 @@ function approvedUrl(operation: ReadOperation) {
   return url.href
 }
 
-function authorizedWire(operation: ReadOperation, outbound: Request) {
+function authorizedWire(operation: ReadOperation, outbound: Request, credential: string) {
   return outbound.method === operation.method && outbound.url === approvedUrl(operation) &&
     outbound.redirect === 'manual' && outbound.body === null &&
     [...outbound.headers.keys()].every((name) => name === 'accept' || name === 'authorization') &&
     outbound.headers.get('Accept') === 'application/json' &&
-    outbound.headers.get('Authorization') === 'Bearer ' + syntheticCredential
+    outbound.headers.get('Authorization') === 'Bearer ' + credential
 }
+
+type Transport = { mode: 'synthetic'; fetch?: FetchBoundary } | { mode: 'live'; fetch?: FetchBoundary; credential: string }
 
 export class VerificationRunner {
   private ledger: Ledger
   private rate: RateBudget
 
   constructor(storage: DurableObjectStorage, private approvals: ReadonlySet<string>,
-    private intercept: Intercept | undefined, private hooks: Hooks = {}) {
+    private transport: Transport, private hooks: BoundaryHooks = {}) {
     this.ledger = verificationLedger(storage)
     this.rate = sqliteRateBudget(storage, defaultLimit, hooks.now)
   }
@@ -48,13 +54,14 @@ export class VerificationRunner {
 
   async inspect(manifest: Manifest) {
     const digest = await manifestDigest(manifest)
-    return this.approvals.has(digest) && this.ledger.bound(manifest, digest)
+    return manifest.mode === this.transport.mode && this.approvals.has(digest) && this.ledger.bound(manifest, digest)
       ? { ok: true as const, evidence: this.ledger.inspect(manifest) } : denied('AUTHORIZATION_UNRECOGNIZED')
   }
 
   async run(manifest: Manifest, id: Operation['id'], signal: AbortSignal) {
-    if (manifest.mode !== 'synthetic') return denied('MODE_DENIED')
-    if (!this.intercept) return denied('INTERCEPT_REQUIRED')
+    if (manifest.mode !== this.transport.mode) return denied('MODE_DENIED')
+    const boundary = this.transport.fetch
+    if (!boundary) return denied('INTERCEPT_REQUIRED')
     if (!current(manifest, this.now())) return denied('AUTHORIZATION_EXPIRED')
     const digest = await manifestDigest(manifest)
     if (!this.approvals.has(digest)) return denied('APPROVAL_REQUIRED')
@@ -64,8 +71,9 @@ export class VerificationRunner {
     try {
       const before = this.ledger.begin(manifest, digest, operation, this.now())
       if (before) return denied(before)
-      const stop = operation.id === 'C01' ? undefined : await this.read(manifest, digest, operation, this.intercept, signal)
-      this.ledger.finish(manifest, operation, stop)
+      const { stop, observation } = signal.aborted ? { stop: 'ABORTED' } :
+        operation.id === 'C01' ? {} : await this.read(manifest, digest, operation, boundary, signal)
+      this.ledger.finish(manifest, operation, stop, observation, this.hooks.beforeProjectionWrite)
       const evidence = this.ledger.inspect(manifest)
       return stop ? { ...denied(stop), evidence } : { ok: true as const, evidence }
     } catch {
@@ -74,12 +82,14 @@ export class VerificationRunner {
     }
   }
 
-  private async read(manifest: Manifest, digest: string, operation: ReadOperation, intercept: Intercept, signal: AbortSignal) {
+  private async read(manifest: Manifest, digest: string, operation: ReadOperation, boundary: FetchBoundary,
+    signal: AbortSignal): Promise<ReadOutcome> {
     let stop: string | undefined
     let consumedRate = false
     let reservedAt = 0
     let attempted = false
     let observedStatus = 0
+    const credential = this.transport.mode === 'live' ? this.transport.credential : syntheticCredential
     const deadline = Math.min(manifest.expiresAt, this.now() + manifest.operationTimeoutMs)
     const admit = () => {
       if (stop) return false
@@ -108,7 +118,7 @@ export class VerificationRunner {
     const guardedFetch: typeof fetch = async (input, init) => {
       const native = new Request(input, init)
       const outbound = this.hooks.fixtureWire?.(native) ?? native
-      if (!consumedRate || outbound.signal.aborted || !authorizedWire(operation, outbound)) {
+      if (!consumedRate || outbound.signal.aborted || !authorizedWire(operation, outbound, credential)) {
         stop = outbound.signal.aborted ? 'ABORTED' : 'OUTBOUND_SCOPE_REJECTED'
         throw new Error(stop)
       }
@@ -129,6 +139,15 @@ export class VerificationRunner {
       if ('denial' in attempt) {
         stop = attempt.denial
         throw new Error(stop)
+      }
+      if (manifest.mode === 'live') {
+        try {
+          this.hooks.beforeSync?.()
+          await this.ledger.sync()
+        } catch {
+          stop = 'EVIDENCE_UNAVAILABLE'
+          throw new Error(stop)
+        }
       }
       try {
         this.hooks.beforeInvoke?.()
@@ -161,9 +180,9 @@ export class VerificationRunner {
       }
       outbound.signal.addEventListener('abort', interrupted, { once: true })
       try {
-        pending = intercept(outbound)
+        pending = boundary(outbound)
       } catch {
-        pending = Promise.reject(new Error('Synthetic response unavailable'))
+        pending = Promise.reject(new Error('Provider response unavailable'))
       }
       const captured = pending.then(
         (value) => ({ ok: true as const, value }),
@@ -203,21 +222,48 @@ export class VerificationRunner {
       }
       return response
     }
-    const client = createTmsClient({ credential: syntheticCredential, rate, fetch: guardedFetch, now: this.hooks.now })
+    const client = createTmsClient({ credential, rate, fetch: guardedFetch, now: this.hooks.now })
     const options = { deadline, signal, admit }
     if (operation.id === 'A01') {
       const result = await client.getShipment(manifest.awb, options)
-      if (!current(manifest, this.now())) return 'AUTHORIZATION_EXPIRED'
-      if (!result.ok) return stop ?? result.code
-      if (result.value.awb !== manifest.awb || result.value.status !== 'NDR' || result.value.opted_out !== false) return 'SHIPMENT_NOT_ELIGIBLE'
-    } else {
-      const { status, page, awb } = operation.query
-      const result = await client.listNdrPage({ status, page, awb }, options)
-      if (!current(manifest, this.now())) return 'AUTHORIZATION_EXPIRED'
-      if (!result.ok) return stop ?? result.code
-      if (result.value.next_page !== null || result.value.data.length !== 1 || result.value.data[0].awb !== awb) {
-        return 'NDR_EVIDENCE_CONFLICT'
+      if (!current(manifest, this.now())) return { stop: 'AUTHORIZATION_EXPIRED' }
+      if (!result.ok) return { stop: stop ?? result.code }
+      const shipment = result.value
+      if (shipment.awb !== manifest.awb) return { stop: 'SHIPMENT_NOT_ELIGIBLE' }
+      return {
+        stop: shipment.status === 'NDR' && shipment.opted_out === false ? undefined : 'SHIPMENT_NOT_ELIGIBLE',
+        observation: manifest.mode === 'live' ? {
+          operation: 'A01',
+          summary: {
+            status: shipment.status === 'NDR' ? 'NDR' : 'OTHER',
+            shipmentMatches: true, optedOut: shipment.opted_out ?? null, paymentMode: shipment.payment_mode ?? null,
+            nextAttemptPresent: shipment.next_attempt !== undefined, timelineCount: shipment.timeline.length,
+          },
+          projection: projectShipmentEvidence(shipment, manifest.awb, credential),
+        } : undefined,
       }
     }
+
+    const { status, page, awb } = operation.query
+    const result = await client.listNdrPage({ status, page, awb }, options)
+    if (!current(manifest, this.now())) return { stop: 'AUTHORIZATION_EXPIRED' }
+    if (!result.ok) return { stop: stop ?? result.code }
+    const { data, next_page } = result.value
+    const outcome: ReadOutcome = {
+      stop: next_page === null && data.length === 1 && data[0].awb === awb ? undefined : 'NDR_EVIDENCE_CONFLICT',
+    }
+    if (manifest.mode === 'live') {
+      const projection = projectNdrEvidence(result.value, awb, credential)
+      outcome.observation = {
+        operation: 'B01',
+        summary: {
+          records: projection.records, matchingShipment: projection.matchingShipment, duplicateEventIds: projection.duplicateEventIds,
+          continuation: !projection.terminalPage,
+          reasonCodePresent: projection.reason.state === 'retained' || projection.reason.state === 'unsupported',
+        },
+        projection,
+      }
+    }
+    return outcome
   }
 }

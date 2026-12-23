@@ -12,6 +12,7 @@ import { customerHttp, resumeCustomer, setupCustomer, verifyCustomer } from './c
 import { openCustomerBrowser, verifyCustomerBrowser } from './customer-browser.ts'
 import { verifySharedRecovery } from './integration.ts'
 import { verifyNativeRunner } from './native-verification.ts'
+import { verifyNativeActivation } from './native-activation.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const root = await mkdtemp(join(tmpdir(), 'relay-runtime-'))
@@ -248,6 +249,8 @@ try {
   const fixture = { ...config, name: 'relay-runtime-fixture', main: join(repo, 'tests/runtime/fixture.ts') }
   if (process.argv.includes('--native-verification-only')) {
     console.log('NATIVE_VERIFICATION ' + JSON.stringify(await verifyNativeRunner(join(root, 'native-verification'))))
+  } else if (process.argv.includes('--native-activation-only')) {
+    console.log('NATIVE_ACTIVATION ' + JSON.stringify(await verifyNativeActivation(join(root, 'native-activation'))))
   } else if (process.argv.some((item) => ['--customer-demo', '--customer-only', '--browser-only', '--shared-only'].includes(item))) {
     await runCustomer(join(root, 'customer'), fixture, process.argv.includes('--customer-demo'))
   } else {
@@ -566,6 +569,7 @@ try {
   console.log('Synthetic sandbox checked exact durable admission, scope, same-key replay and one-time consumption.')
   await runCustomer(join(root, 'customer'), fixture)
   console.log('NATIVE_VERIFICATION ' + JSON.stringify(await verifyNativeRunner(join(root, 'native-verification'))))
+  console.log('NATIVE_ACTIVATION ' + JSON.stringify(await verifyNativeActivation(join(root, 'native-activation'))))
 
   for (const output of logs) {
     for (const secret of sensitiveValues) assert.ok(!output.includes(secret), 'Runtime stdout contains a credential')

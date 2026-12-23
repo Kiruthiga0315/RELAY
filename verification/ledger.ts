@@ -1,4 +1,16 @@
-import { current, type Manifest, type Operation } from './manifest'
+import { current, type VerificationManifest as Manifest, type Operation } from './manifest'
+import { publicNdrEvidence, publicShipmentEvidence, type NdrEvidence, type ShipmentEvidence } from './evidence'
+
+type ShipmentObservation = { status: 'NDR' | 'OTHER'; shipmentMatches: boolean; optedOut: boolean | null;
+  paymentMode: 'cod' | 'prepaid' | null; nextAttemptPresent: boolean; timelineCount: number }
+type NdrObservation = { records: number; matchingShipment: number; duplicateEventIds: number;
+  continuation: boolean; reasonCodePresent: boolean }
+export type ReadObservation =
+  | { operation: 'A01'; summary: ShipmentObservation; projection: ShipmentEvidence | null }
+  | { operation: 'B01'; summary: NdrObservation; projection: NdrEvidence }
+
+const observationKey = (manifest: Manifest, id: Operation['id']) => `live-observation:${manifest.authorizationId}:${id}`
+const projectionKey = (manifest: Manifest, id: Operation['id']) => `live-projection-v1:${manifest.authorizationId}:${id}`
 
 export function verificationLedger(storage: DurableObjectStorage) {
   const sql = storage.sql
@@ -75,14 +87,27 @@ export function verificationLedger(storage: DurableObjectStorage) {
 
   return {
     begin, admissible, consume, bound,
+    sync: () => storage.sync(),
     invoked: (id: number, now: number) => sql.exec('UPDATE verification_starts SET invoked_at=? WHERE id=?', now, id),
     response: (id: number, status: number, elapsed: number) =>
       sql.exec('UPDATE verification_starts SET status=?,elapsed_ms=? WHERE id=?', status, elapsed, id),
     failedStart: (id: number, error: string, elapsed: number) =>
       sql.exec('UPDATE verification_starts SET error=?,elapsed_ms=? WHERE id=? AND status IS NULL', error, elapsed, id),
-    finish: (manifest: Manifest, operation: Operation, code: string | undefined) =>
-      sql.exec(`UPDATE verification_steps SET state=?,code=? WHERE authorization=? AND op=? AND state='RUNNING'`,
-        code ? 'STOPPED' : 'SUCCEEDED', code ?? null, manifest.authorizationId, operation.id),
+    finish(manifest: Manifest, operation: Operation, code?: string, observation?: ReadObservation, beforeProjectionWrite?: () => void) {
+      storage.transactionSync(() => {
+        const changed = sql.exec<{ op: string }>(`
+          UPDATE verification_steps SET state=?,code=? WHERE authorization=? AND op=? AND state='RUNNING' RETURNING op
+        `, code ? 'STOPPED' : 'SUCCEEDED', code ?? null, manifest.authorizationId, operation.id).toArray()
+        if (changed.length !== 1) throw new Error('Verification step is no longer running')
+        if (!observation) return
+        if (manifest.mode !== 'live' || observation.operation !== operation.id) throw new Error('Observation scope mismatch')
+        storage.kv.put(observationKey(manifest, operation.id), observation.summary)
+        if (observation.projection) {
+          beforeProjectionWrite?.()
+          storage.kv.put(projectionKey(manifest, operation.id), observation.projection)
+        }
+      })
+    },
     inspect(manifest: Manifest) {
       const operations = manifest.operations.map((op) => ({
         operation: op.id, limits: counts(manifest, op), state: state(manifest, op.id) ?? null,
@@ -93,8 +118,18 @@ export function verificationLedger(storage: DurableObjectStorage) {
         elapsedMs: number | null; error: string | null
       }>(`SELECT op,ordinal,consumed_at AS consumedAt,invoked_at AS invokedAt,status,elapsed_ms AS elapsedMs,error
         FROM verification_starts WHERE authorization=? ORDER BY id`, manifest.authorizationId).toArray()
+      const shipment = manifest.mode === 'live' ? storage.kv.get<ShipmentEvidence>(projectionKey(manifest, 'A01')) : undefined
+      const ndr = manifest.mode === 'live' ? storage.kv.get<NdrEvidence>(projectionKey(manifest, 'B01')) : undefined
       return {
         authorization: manifest.authorizationId, operations,
+        ...(manifest.mode === 'live' ? { observations: {
+          A01: storage.kv.get<ShipmentObservation>(observationKey(manifest, 'A01')) ?? null,
+          B01: storage.kv.get<NdrObservation>(observationKey(manifest, 'B01')) ?? null,
+        } } : {}),
+        ...(shipment || ndr ? { projection: {
+          A01: shipment ? publicShipmentEvidence(shipment) : null,
+          B01: ndr ? publicNdrEvidence(ndr) : null,
+        } } : {}),
         normalization: operations.find((entry) => entry.operation === 'C01')?.state?.state === 'SUCCEEDED'
           ? { shipment: 'MATCHED_ELIGIBLE_NDR', openNdr: 'ONE_EXACT_MATCH_ON_TERMINAL_PAGE' } : null,
         starts: starts.map((entry, index) => ({ ...entry, rate: 'RESERVATION_CONSUMED',
