@@ -63,7 +63,11 @@ export const responseSchemas = {
     opted_out: z.boolean().optional(),
     next_attempt: z.unknown().optional(),
     address: z.unknown().optional(),
-    payment_mode: z.unknown().optional(),
+    payment_mode: z.unknown().transform((value): 'cod' | 'prepaid' | undefined => {
+      if (typeof value !== 'string') return undefined
+      const canonical = value.toLowerCase()
+      return canonical === 'cod' || canonical === 'prepaid' ? canonical : undefined
+    }).optional(),
   }),
   pincode: z.object({ valid: z.boolean(), serviceable: z.boolean() })
     .refine(({ valid, serviceable }) => valid || !serviceable),

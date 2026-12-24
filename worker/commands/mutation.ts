@@ -1,8 +1,8 @@
 import { classifyMutation, tmsEndpoints, tmsOrigin, type PreparedMutation } from '../tms/contracts'
-import { retryAfter, validTmsCredential, type RateBudget } from '../tms/transport'
+import { reservationValidityMs, retryAfter, validTmsCredential, type RateBudget } from '../tms/transport'
 
 export function hasFreshReservation(reservedAt: number, now: number) {
-  return now >= reservedAt && now - reservedAt <= 250
+  return now >= reservedAt && now - reservedAt <= reservationValidityMs
 }
 
 export function mutationUrl(request: PreparedMutation) {
@@ -18,8 +18,9 @@ export function mutationUrl(request: PreparedMutation) {
 
 // This module is only invoked by the journal after its synchronous dispatch claim.
 export async function sendMutation(fetcher: typeof fetch, url: URL, credential: string,
-  request: PreparedMutation, key: string, rate: RateBudget, signal: AbortSignal) {
+  request: PreparedMutation, key: string, rate: RateBudget, signal: AbortSignal, admit: () => boolean) {
   if (signal.aborted || url.href !== mutationUrl(request).href || !validTmsCredential(credential)) return { kind: 'not_dispatched' as const }
+  if (!admit() || signal.aborted) return { kind: 'not_dispatched' as const }
   let abort: (() => void) | undefined
   try {
     const response = await Promise.race([

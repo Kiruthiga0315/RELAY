@@ -4,6 +4,9 @@ export const commandKey = 'synthetic-relay-runtime-command-key'
 export const policyKey = 'synthetic-relay-runtime-policy-key'
 export const extraKey = 'synthetic-relay-runtime-extra-key'
 export const fenceKey = 'synthetic-relay-runtime-fence-key'
+export const conversationKey = 'synthetic-relay-runtime-conversation-key'
+export const conversationCredential = (header: string | null) =>
+  header !== null && new RegExp(`^Bearer ${conversationKey}-[0-9]+$`).test(header)
 const decoder = new TextEncoder()
 
 export async function fingerprint(text: string) {
@@ -17,23 +20,55 @@ export type SyntheticEntry = { key: string; digest: string; path: string }
 export async function syntheticCommands(storage: DurableObjectStorage, request: Request) {
   const url = new URL(request.url)
   if (url.origin !== tmsOrigin || request.redirect !== 'manual' ||
-      ![commandKey, policyKey, extraKey, fenceKey].some((key) => request.headers.get('Authorization') === `Bearer ${key}`)) {
+      !([commandKey, policyKey, extraKey, fenceKey].some((key) => request.headers.get('Authorization') === `Bearer ${key}`) || conversationCredential(request.headers.get('Authorization')))) {
     throw new Error('Synthetic request boundary rejected')
   }
+  if (['450', '451', '452', '500'].some((tenant) => request.headers.get('Authorization') === `Bearer ${conversationKey}-${tenant}`)) {
+    return new Response(null, { status: 401 })
+  }
   if (url.pathname === '/v1/ndr' && request.method === 'GET') {
+    const awb = url.searchParams.get('awb')
+    if (awb?.startsWith('cmd-conv-')) {
+      const counter = `ndr-reads:${awb}`
+      storage.kv.put(counter, (storage.kv.get<number>(counter) ?? 0) + 1)
+      const reason_code = awb.includes('address') ? 'ADDRESS_ISSUE' : awb.includes('payment') ? 'COD_NOT_READY'
+        : awb.includes('refusal') ? 'CUSTOMER_REFUSED' : awb.includes('unmapped') ? 'SYNTHETIC_UNKNOWN' : 'CUSTOMER_NOT_REACHABLE'
+      const event = { awb, ndr_id: `ndr:${awb}`, reason_code }
+      const page = Number(url.searchParams.get('page'))
+      if (awb.endsWith('shared-ndr-paged')) return Response.json({ data: [event], next_page: page === 1 ? 2 : null })
+      if (awb.endsWith('shared-ndr-incomplete')) return Response.json({ data: [event], next_page: page + 1 })
+      if (awb.endsWith('shared-ndr-distinct')) return Response.json({ data: [event, { ...event, ndr_id: `another:${awb}` }], next_page: null })
+      return Response.json({ data: [event], next_page: null })
+    }
     return Response.json({ data: [
       { ndr_id: 'conflicting-ndr', awb: 'cmd-quarantined' },
       { ndr_id: 'conflicting-ndr', awb: 'cmd-wrong-shipment' },
     ], next_page: null })
   }
   if (url.pathname.startsWith('/v1/pincodes/') && request.method === 'GET') {
-    return Response.json({ valid: true, serviceable: !url.pathname.endsWith('000000') })
+    if (conversationCredential(request.headers.get('Authorization'))) {
+      storage.kv.put('conversation-pin-reads', (storage.kv.get<number>('conversation-pin-reads') ?? 0) + 1)
+    }
+    if (/\/(242424|240000)$/u.test(url.pathname)) await new Promise((resolve) => setTimeout(resolve, 350))
+    if (url.pathname.endsWith('111444')) return new Response(null, { status: 401 })
+    return Response.json({ valid: true, serviceable: !/\/(000000|240000)$/u.test(url.pathname) })
   }
   const [, api, collection, awb, op] = url.pathname.split('/')
   if (api !== 'v1' || collection !== 'shipments' || !awb?.startsWith('cmd-')) throw new Error('Synthetic shipment unavailable')
   const state: Shipment = storage.kv.get<Shipment>(`provider:${awb}`) ??
-    { awb, status: awb.includes('unknown') ? 'UNKNOWN_STATUS' : 'NDR', payment_mode: 'cod', opted_out: false, next_attempt: null, timeline: [] }
+    { awb, status: awb === 'cmd-unknown' ? 'UNKNOWN_STATUS' : 'NDR', payment_mode: awb.includes('already-prepaid') ? 'prepaid' : 'cod', opted_out: awb.includes('prior-opt-out'), next_attempt: null, timeline: [] }
   if (request.method === 'GET' && !op) {
+    if (awb === 'cmd-conv-eval-unknown') return new Response(null, { status: 404 })
+    if (awb.startsWith('cmd-conv-')) {
+      const counter = `reads:${awb}`
+      storage.kv.put(counter, (storage.kv.get<number>(counter) ?? 0) + 1)
+      if (awb === 'cmd-conv-eval-rate-limit' && storage.kv.get<number>(counter) === 3) {
+        return new Response(null, { status: 429, headers: { 'Retry-After': '2' } })
+      }
+      if (awb.includes('upper-cod') && state.payment_mode === 'cod') return Response.json({ ...state, payment_mode: 'COD' })
+      if (awb.includes('unknown-mode')) return Response.json({ ...state, payment_mode: 'SYNTHETIC_UNKNOWN' })
+      if (awb.includes('provider-reads-fail') && state.timeline.length) return new Response(null, { status: 401 })
+    }
     if (awb.includes('read-unavailable') && state.timeline.length) return Response.json({ status: 32 })
     if (awb.includes('stop-before') && storage.kv.get<boolean>('proposal-read-complete')) {
       await new Promise((resolve) => setTimeout(resolve, 250))
@@ -59,6 +94,7 @@ export async function syntheticCommands(storage: DurableObjectStorage, request: 
   if (state.timeline.some((item) => item.idempotency_key === key)) return new Response(null, { status: 200 })
   if (awb.includes('replay') && prior.length === 0) return new Response(null, { status: 503 })
 
+  if (awb.includes('no-effect-uncertain') && op !== 'opt-out') return new Response(null, { status: 503 })
   const payload = JSON.parse(body)
   const from = { ...state, timeline: [...state.timeline] }
   switch (op) {
@@ -72,7 +108,7 @@ export async function syntheticCommands(storage: DurableObjectStorage, request: 
     case 'opt-out': state.opted_out = true; break
     default: throw new Error('Synthetic operation rejected')
   }
-  state.timeline.push({ id: crypto.randomUUID(), idempotency_key: key })
+  state.timeline.push(awb.includes('observed-only') ? { id: crypto.randomUUID() } : { id: crypto.randomUUID(), idempotency_key: key })
   storage.kv.put(`provider:${awb}`, state)
   if (awb.includes('lost')) {
     storage.kv.put(`hidden:${awb}`, from)
@@ -86,6 +122,7 @@ export async function syntheticCommands(storage: DurableObjectStorage, request: 
     await new Promise((resolve) => setTimeout(resolve, 450))
     return new Response(null, { status: 500 })
   }
+  if (op === 'payment-mode' && awb.startsWith('cmd-conv-')) return Response.json({ payment_link: 'https://synthetic.invalid/unsupported-link' })
   return new Response(null, { status: 200 })
 }
 

@@ -42,3 +42,34 @@ The controlled sandbox run verified a dedicated authenticated read, a persisted 
 ## Day 01 freeze status
 
 The foundation supports M2 and the initial controlled M4 reattempt with independently observed intended state. General live write-back, evaluator routes, multilingual orchestration, operations workflows and broader safety integration remain Day 02 or later dependencies. The audit distinguishes the historical real sandbox gate from current synthetic verification. [Day 01 acceptance](phase-01g-review.md#day-01-acceptance-matrix)
+
+## Phase 02A integration evidence
+
+| Requirement | Source | Implementation and evidence | Status |
+| --- | --- | --- | --- |
+| M2 | Official TMS PDF, Day 02 handoff | Fixed HTTPS native path, read contract, bounded retries, one-use rolling quota, independent GET, synthetic transport and Wrangler tests | Implemented for synthetic verification. Actual native sandbox and deployment NOT EVALUATED. |
+| M4 | Official write-back requirements and owner-approved disposition | Durable OBSERVED vs VERIFIED, tenant-scoped operator grant and latest trusted evidence reference, atomic retained/released lock audit, fresh proposal and confirmation | Internal mechanism verified with synthetic evidence. Public ops workflow stays planned. |
+| M6 | Client brief and dashboard STOP safety | Shipment suppression, proposal invalidation, ordinary preflight and dispatch fences, human takeover, read-only reconciliation | Foundation verified synthetically; future messaging behavior remains planned. |
+| Phase 02A A5/A6 | Day 02 handoff, explicit owner phase mandate | First admission 420,000 ms cutoff, persistent migration, reservation/cooldown checks at actual egress and bounded reconciliation | See acceptance evidence in [Phase 02A review](phase-02a-review.md). |
+
+The owner approved ACKNOWLEDGE_AND_RETAIN_LOCK as the conservative disposition and AUTHORIZE_LOCK_RELEASE only with exact operator authority, reliable shipment-specific trusted evidence and atomic audit. This does not promote OBSERVED or authorize a mutation. See [command lifecycle](command-lifecycle.md#phase-02a-native-readiness-and-operator-resolution). M1, M3, evaluator endpoints, full ops, messaging, model integration and voice remain later work.
+
+## Phase 02B interpreter foundation
+
+M3 now has an offline candidate interface with bounded EN, HI, Hinglish and TA interpretation, typed trusted context, IST date/slot validation, and explicit ambiguity and fallback. M6 receives synthetic evidence for protected STOP, refusal, polarity, safe masking and model containment. Customer conversation, reminders, evaluator hooks, hosted model benchmarking, pilot outcomes and live effects remain later work. Interpretability and coverage are measured separately from command authorization. See the [Phase 02B acceptance matrix](phase-02b-review.md#acceptance-matrix) and [Phase 02C handoff](phase-02c-handoff.md).
+
+## Phase 02B AI utility follow-up
+
+M3 hosted semantic utility remains an open **P2** capability limitation. On 37 novel synthetic paraphrases, 20 returned locally and 17 were privacy-gated, including one correct clarification and 16 structurally unreachable intent misses. The instrumented synthetic adapter received zero calls. Intent was 21/37 at both baseline and architectural upper bound. Date expression and slot were each 9/13 at both baseline and upper bound. Actual hosted model accuracy remains **NOT EVALUATED**.
+
+The limitation does not block deterministic Phase 02C orchestration. Final AI integration acceptance requires the [December 24 evaluation and privacy gate](phase-02c-handoff.md#deferred-december-24-model-integration-gate) to demonstrate incremental model utility while preserving the existing M6 safeguards.
+
+## Phase 02C workflow evidence
+
+The [Phase 02C review](phase-02c-review.md) maps C01–C72 to the actual verification, including separate entries for appointment, address, payment mode, refusal, consent, language, reminders, concurrency and migration. The [Phase 02D handoff](phase-02d-handoff.md) preserves the exact registered evaluator contracts. Phase 02B's deferred AI utility gate still applies.
+
+Phase 02C.1 closes C36 for durable explicit voice preference capture. The synthetic evidence covers separate text and structured permission, standalone refusal, later revocation, duplicate and concurrent input, and restart under the original deadline. It also verifies tenant, global STOP and ownership fences. The actual outbound voice bonus B1 remains outside this implementation. C28 and C58 retain the owner-accepted external payment-link limitation for synthetic evaluator integration. Repeated-NDR redesign stays with Phase 02F.
+
+## Phase 02D evaluator evidence
+
+The registered evaluator shapes are implemented behind the default-disabled gate with encrypted tenant credential binding, scoped conversation capabilities, exact proposal exposure checks and truthful provider response status. The [Phase 02D review](phase-02d-review.md) traces D01–D70 to local HTTP and regression evidence. Organizer evaluator execution, scoring and native or deployed connectivity remain unevaluated.

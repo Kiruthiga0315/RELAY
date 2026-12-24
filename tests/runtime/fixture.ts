@@ -1,17 +1,29 @@
-import { commandKey, policyKey, extraKey, fenceKey, nextDate, syntheticCommands, fingerprint, type SyntheticEntry } from './commands'
+import { verifyRecovery, resumeRecovery } from './conversation'
+import { commandKey, policyKey, extraKey, fenceKey, nextDate, syntheticCommands, fingerprint, conversationCredential, conversationKey, type SyntheticEntry } from './commands'
 import type { MutationInput } from '../../worker/tms/contracts'
 import healthApp from '../../worker/app'
 import { TenantCoordinator as Coordinator } from '../../worker/tenant/coordinator'
 import { decryptCredential, encryptCredential, tenantIdentity, type CredentialEnvelope } from '../../worker/tenant/credentials'
 import { resolveTenant, type TenantEnv } from '../../worker/tenant/identity'
+import { operatorGrantMessage, type OperatorGrant } from '../../worker/commands/operator'
 import { initializeSchema, schemaVersion } from '../../worker/tenant/schema'
 import { sqliteRateBudget, rateLimit } from '../../worker/tms/rate-limit'
 import { tmsOrigin } from '../../worker/tms/contracts'
+import { openEvaluatorHandle } from '../../worker/evaluator/handle'
+import { openCustomerAuthorization, sealCustomerAuthorization } from '../../worker/customer/authorization'
+import { cookieName } from '../../worker/customer/contract'
+import { keyFor, type Session } from '../../worker/customer/state'
+import { locales, type Locale } from '../../worker/conversation/contracts'
 
 interface TestEnv extends Omit<TenantEnv, 'TENANTS'> {
   TENANTS: DurableObjectNamespace<TenantCoordinator>
+  RELAY_RUNTIME_NATIVE?: string
+  TMS_MUTATIONS_ENABLED?: string
+  OPS_RESOLUTION_KEY?: string
   RELAY_RUNTIME_TESTS?: string
   RELAY_RUNTIME_TOKEN?: string
+  EVAL_ENABLED?: string
+  CUSTOMER_ENABLED?: string
 }
 
 const credentialA = 'synthetic-relay-runtime-credential-alpha'
@@ -39,10 +51,130 @@ async function reject(operation: () => unknown, expected: string) {
 // fixed synthetic observations and never accept SQL or arbitrary object identifiers.
 export class TenantCoordinator extends Coordinator {
   private upstreamCalls = 0
+  private fixtureClock: { value?: number }
 
   constructor(ctx: DurableObjectState, env: TestEnv) {
+    const clock: { value?: number } = {}
     super(ctx, env, async (input, init) => this.fakeUpstream(input, init),
-      async (input, init) => syntheticCommands(this.ctx.storage, new Request(input, init)))
+      env.RELAY_RUNTIME_NATIVE === '1' ? undefined : async (input, init) => syntheticCommands(this.ctx.storage, new Request(input, init)),
+      undefined, () => clock.value ?? Date.now())
+    this.fixtureClock = clock
+  }
+
+  recoveryWindow(awb: string) {
+    return this.sql.exec<{ admitted_at: number; deadline: number }>('SELECT admitted_at,deadline FROM recovery_windows WHERE awb=?', awb).one()
+  }
+
+  verifyExactCaseCutoff() {
+    const fixed = Date.now()
+    this.fixtureClock.value = fixed
+    try {
+      for (let i = 0; i < 24; i++) {
+        for (const [label, offset] of [['before', 1], ['exact', 0], ['after', -1]] as const) {
+          const awb = `cmd-cutoff-${label}-${i}`
+          this.createCase(awb, awb)
+          this.setRecoveryDeadline(awb, fixed + offset)
+          check(this.updateWorkflow(awb, 0, 'COLLECTING').applied === (offset > 0), `case cutoff ${label}`)
+        }
+      }
+    } finally {
+      this.fixtureClock.value = undefined
+    }
+  }
+
+  async prepareCustomer(awb: string, locale: Locale, expired: boolean) {
+    check(this.env.CUSTOMER_ENABLED === 'true' && this.env.TMS_MUTATIONS_ENABLED !== 'true', 'synthetic customer transport')
+    check(/^cmd-conv-customer-[a-z0-9-]{1,45}$/u.test(awb), 'synthetic customer shipment')
+    const opened = await this.startRecovery(awb, locale)
+    check(opened.ok && this.ctx.id.name, 'synthetic customer admission')
+    const id = opened.conversation.id
+    const prior = this.ctx.storage.kv.get<Session>(keyFor(id))
+    const session = prior ?? { id: crypto.randomUUID(), viewId: crypto.randomUUID(), shipment: awb, locale, inputIds: [], offered: {},
+      expiresAt: expired ? Date.now() - 1 : opened.conversation.deadline + 420_000 }
+    this.ctx.storage.kv.put(keyFor(id), session)
+    return sealCustomerAuthorization(this.env.TENANT_ENCRYPTION_KEY, {
+      tenant: this.ctx.id.name, id, session: session.id, expiresAt: session.expiresAt,
+    })
+  }
+
+  async customerFixture(id: string, action: string) {
+    const current = this.getCase(id)
+    check(current?.awb.startsWith('cmd-conv-customer-'), 'synthetic customer test action')
+    if (action === 'takeover') await this.takeOverRecovery(id, current.version)
+    if (action === 'cooldown') this.delayOutbound(3800)
+    if (action === 'restart-cooldown') this.delayOutbound(8000)
+    if (action === 'expire' || action === 'remind') {
+      await this.setRecoveryTimer(id, current.awb, action === 'expire' ? 'expiry' : 'reminder')
+      await this.alarm()
+    }
+    const view = await this.getRecovery(id)
+    check(view.ok, 'synthetic customer fixture snapshot')
+    return { ...this.recoveryEvidence(current.awb, id), command: view.conversation.command,
+      deadline: view.conversation.deadline, contact: view.conversation.contact, voice: view.conversation.voice }
+  }
+
+  rejectedCredentialState() {
+    const bound = this.sql.exec<{ count: number }>('SELECT count(*) AS count FROM tenant').one().count
+    const recoveries = this.sql.exec<{ count: number }>('SELECT count(*) AS count FROM recovery_conversations').one().count
+    return { bound, recoveries }
+  }
+
+  setRecoveryDeadline(awb: string, deadline: number) {
+    this.sql.exec('UPDATE recovery_windows SET admitted_at=?,deadline=? WHERE awb=?', deadline - 420_000, deadline, awb)
+  }
+
+  observedAudit(awb: string, commandId?: string) {
+    const command = this.sql.exec<{ id: string; status: string; evidence: string; lock_released: number; authorized_version: number; workflow_version: number; attempts: number; fence: number }>(
+      "SELECT id,status,evidence,lock_released,authorized_version,workflow_version,attempts,fence FROM mutation_commands WHERE awb=? AND status='OBSERVED' AND (? IS NULL OR id=?)", awb, commandId ?? null, commandId ?? null,
+    ).one()
+    const resolutions = this.sql.exec<{ disposition: string; actor: string; evidence_ref: string }>('SELECT disposition,actor,evidence_ref FROM observed_resolutions WHERE command_id=? ORDER BY rowid', command.id).toArray()
+    return { command, resolutions }
+  }
+
+  changeReviewEvidence(awb: string, conflict: boolean) {
+    const state = this.ctx.storage.kv.get<Record<string, unknown>>(`provider:${awb}`)
+    check(state, 'synthetic shipment exists')
+    const key = `review-original:${awb}`
+    if (conflict) {
+      this.ctx.storage.kv.put(key, state)
+      this.ctx.storage.kv.put(`provider:${awb}`, { ...state, address: { line1: 'Changed synthetic address' } })
+    } else {
+      this.ctx.storage.kv.put(`provider:${awb}`, this.ctx.storage.kv.get(key)!)
+      this.ctx.storage.kv.delete(key)
+    }
+  }
+
+  clearCooldown() { this.sql.exec('DELETE FROM tms_cooldown') }
+
+  verifyReservationConsumption() {
+    let time = Date.now() + 120_000
+    const rate = sqliteRateBudget(this.ctx.storage, 30, () => time)
+    const stale = rate.reserve()
+    check(stale.allowed, 'stale reservation admitted')
+    time += 251
+    check(!stale.consume(), 'stale reservation denied at egress')
+    const fresh = rate.reserve()
+    check(fresh.allowed && fresh.consume() && !fresh.consume(), 'one-use fresh reservation')
+    const held = rate.reserve()
+    check(held.allowed, 'reservation before cooldown')
+    rate.deferUntil(time + 500)
+    check(!held.consume(), 'cooldown revoked unused reservation')
+  }
+
+  verifyV5Rollback() {
+    const before = this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('DROP TABLE recovery_windows')
+        this.sql.exec('UPDATE schema_version SET version=4 WHERE id=1')
+        initializeSchema(this.ctx.storage)
+      })
+      throw new Error('Negative control unexpectedly succeeded')
+    } catch (error) {
+      check(error instanceof Error && /duplicate column|already exists/i.test(error.message), 'v5 migration rollback')
+    }
+    check(this.sql.exec<{ version: number }>('SELECT version FROM schema_version').one().version === before, 'v5 version restored')
+    this.sql.exec('SELECT awb FROM recovery_windows').toArray()
   }
 
   private get sql() {
@@ -52,7 +184,8 @@ export class TenantCoordinator extends Coordinator {
   private async fakeUpstream(input: RequestInfo | URL, init?: RequestInit) {
     const request = new Request(input, init)
     const url = new URL(request.url)
-    if ([commandKey, policyKey, extraKey, fenceKey].some((credential) => request.headers.get('Authorization') === `Bearer ${credential}`)) {
+    if ([commandKey, policyKey, extraKey, fenceKey].some((credential) => request.headers.get('Authorization') === `Bearer ${credential}`) ||
+        conversationCredential(request.headers.get('Authorization'))) {
       return syntheticCommands(this.ctx.storage, request)
     }
     const expected = [rateA, rateB, rateC].map((credential) => `Bearer ${credential}`)
@@ -67,6 +200,102 @@ export class TenantCoordinator extends Coordinator {
       return new Response(null, { status: 429, headers: { 'Retry-After': '120' } })
     }
     return Response.json({ valid: true, serviceable: true })
+  }
+
+  recoveryEvidence(awb: string, id: string) {
+    const state = this.ctx.storage.kv.get<Record<string, unknown>>(`provider:${awb}`)
+    const turns = this.sql.exec<{ message_id: string; reply: string | null }>(
+      "SELECT message_id,reply FROM recovery_turns WHERE conversation_id=? AND message_id LIKE '@%' ORDER BY message_id", id,
+    ).toArray()
+    return { reads: this.ctx.storage.kv.get<number>(`reads:${awb}`) ?? 0,
+      ndrReads: this.ctx.storage.kv.get<number>(`ndr-reads:${awb}`) ?? 0,
+      pinReads: this.ctx.storage.kv.get<number>('conversation-pin-reads') ?? 0,
+      posts: this.commandHistory(awb).map(({ path, digest }) => ({ path, digest })), state: state?.status ?? null, turns }
+  }
+
+  voiceConsentEvidence(id: string) {
+    return this.sql.exec<{ message_id: string; reply: string; proposal_id: string | null; created_at: number }>(`
+      SELECT message_id,reply,proposal_id,created_at FROM recovery_turns
+      WHERE conversation_id=? AND reply IN ('voiceAllowedText','voiceAllowedChoice','voiceSuppressedText','voiceSuppressedChoice')
+      ORDER BY rowid
+    `, id).toArray()
+  }
+
+  async setRecoveryTimer(id: string, awb: string, purpose: 'reminder' | 'expiry', delay = 0) {
+    check(awb.startsWith('cmd-conv-'), 'synthetic recovery timer')
+    const now = Date.now()
+    if (purpose === 'expiry') {
+      this.setRecoveryDeadline(awb, now)
+      this.sql.exec('UPDATE recovery_conversations SET close_at=? WHERE id=? AND awb=?', now, id, awb)
+    } else {
+      this.sql.exec('UPDATE recovery_conversations SET reminder_at=? WHERE id=? AND awb=?', now + delay, id, awb)
+      if (delay > 0) await this.ctx.storage.setAlarm(now + delay)
+    }
+  }
+
+  runRecoveryAlarm() { return this.alarm() }
+
+  async evaluatorFixture(id: string, operation: string) {
+    const local = this.getCase(id)
+    check(local?.awb.startsWith('cmd-conv-eval-'), 'isolated evaluator fixture')
+    if (operation === 'takeover') await this.takeOverRecovery(id, local.version)
+    if (operation === 'expire' || operation === 'remind') {
+      await this.setRecoveryTimer(id, local.awb, operation === 'expire' ? 'expiry' : 'reminder')
+      if (operation === 'expire') {
+        this.sql.exec("UPDATE mutation_commands SET next_at=? WHERE conversation_id=? AND status='READY'", Date.now(), id)
+      }
+      await this.alarm()
+    }
+    if (operation === 'cooldown') this.delayOutbound(3900)
+    if (operation === 'long-cooldown') this.delayOutbound(9000)
+    if (operation === 'interrupt') {
+      const key = `evaluator:v1:${id}`
+      const state = this.ctx.storage.kv.get<object>(key)
+      check(state, 'evaluator fixture session available')
+      this.ctx.storage.kv.put(key, { ...state, interrupted: 'synthetic-incomplete-turn' })
+    }
+    if (operation === 'hidden-proposal') {
+      const read = await this.getRecovery(id)
+      check(read.ok, 'evaluator fixture turn available')
+      const result = await this.processRecoveryTurn({
+        id, messageId: crypto.randomUUID(), expectedRevision: read.conversation.revision,
+        input: { kind: 'text', text: `Please deliver ${nextDate()} morning` },
+      })
+      check(result.ok && result.conversation.proposal?.kind === 'reattempt', 'unexposed proposal created through shared path')
+    }
+    const result = await this.getRecovery(id)
+    check(result.ok, 'evaluator fixture snapshot available')
+    const { deadline, workflow, contact, voice, ownership, command, proposal, revision, optOut } = result.conversation
+    return { deadline, workflow, contact, voice, ownership, command, proposal, revision, optOut,
+      ...this.recoveryEvidence(local.awb, id) }
+  }
+
+  verifyV6Rollback() {
+    const rollback = new Error('Restore the pre-test schema')
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('DROP TABLE recovery_turns')
+        this.sql.exec('DROP TABLE recovery_conversations')
+        this.sql.exec('CREATE TABLE recovery_turns (collision INTEGER)')
+        this.sql.exec('UPDATE schema_version SET version=5 WHERE id=1')
+        let collided = false
+        try { initializeSchema(this.ctx.storage) }
+        catch (error) { collided = error instanceof Error && /already exists/i.test(error.message) }
+        check(collided, 'v6 injected late collision')
+        this.sql.exec('SELECT collision FROM recovery_turns').toArray()
+        let rolledBack = false
+        try { this.sql.exec('SELECT id FROM recovery_conversations') }
+        catch (error) { rolledBack = error instanceof Error && /no such table/i.test(error.message) }
+        check(this.sql.exec<{version: number}>('SELECT version FROM schema_version').one().version === 5 && rolledBack,
+          'failed v6 left the populated prior schema unchanged')
+        throw rollback
+      })
+    } catch (error) {
+      if (error !== rollback) throw error
+    }
+    this.sql.exec('SELECT id FROM recovery_conversations').toArray()
+    this.sql.exec('SELECT message_id FROM recovery_turns').toArray()
+    check(this.sql.exec<{version: number}>('SELECT version FROM schema_version').one().version === 6, 'v6 schema preserved')
   }
 
   commandHistory(awb: string) {
@@ -166,7 +395,8 @@ export class TenantCoordinator extends Coordinator {
     this.sql.exec('UPDATE tms_cooldown SET until_ms=0 WHERE id=1')
     this.delayOutbound(20_000)
     this.sql.exec(`UPDATE mutation_commands SET status='WRITE_UNCERTAIN',checks=0,next_at=?,
-      created_at=CASE WHEN ? THEN 0 ELSE created_at END WHERE id=?`, Date.now(), Number(expired), id)
+      created_at=CASE WHEN ? THEN 0 ELSE created_at END,
+      reconcile_until=CASE WHEN ? THEN 0 ELSE reconcile_until END WHERE id=?`, Date.now(), Number(expired), Number(expired), id)
     await this.alarm()
     const readBack = () => this.sql.exec<{ checks: number; status: string; next_at: number | null }>(
       'SELECT checks,status,next_at FROM mutation_commands WHERE id=?', id,
@@ -590,7 +820,7 @@ async function verifyAdditionalPolicy(env: TestEnv) {
   check(!(await stub.proposeAction('address-case', 1, { ...action, body: { ...address, pincode: '000000' } })).ok,
     'negative PIN serviceability')
   const stale = await stub.proposeAction('address-case', 1, action)
-  check(stale.ok, 'address proposal with positive serviceability')
+  check(stale.ok, 'address proposal with positive serviceability' + (stale.ok ? '' : ` (${stale.code})`))
   await stub.editEncryptedProposal(stale.binding.proposalId, env.TENANT_ENCRYPTION_KEY, name, 'stale-pin')
   check(!(await stub.confirmAction(stale.binding)).ok, 'stale PIN rejected')
   const mismatched = await stub.proposeAction('address-case', stale.binding.revision, action)
@@ -719,17 +949,184 @@ async function verifyAdditionalPolicy(env: TestEnv) {
   return { ok: true }
 }
 
+async function operatorGrant(env: TestEnv, tenant: string): Promise<OperatorGrant> {
+  check(env.OPS_RESOLUTION_KEY, 'synthetic operator key configured')
+  const raw = Uint8Array.from(env.OPS_RESOLUTION_KEY.match(/../g)!, (part) => Number.parseInt(part, 16))
+  const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const grant = { tenant, actor: 'synthetic-operator', expiresAt: Date.now() + 120_000 }
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(operatorGrantMessage(grant)))
+  return { ...grant, signature: Array.from(new Uint8Array(signature), (byte) => byte.toString(16).padStart(2, '0')).join('') }
+}
+
+async function verifyNativeReadiness(env: TestEnv) {
+  const { stub, name } = await rateTenant(env, commandKey)
+  const { stub: other, name: otherName } = await rateTenant(env, policyKey)
+  const awb = 'cmd-observed-native'
+  const action: MutationInput = { kind: 'address', awb, body: { line1: 'Synthetic street', landmark: 'Gate', city: 'Example', pincode: '123456' } }
+  const first = await stub.confirmAction(await caseProposal(stub, 'native-first', action))
+  check(first.ok, 'native first admission')
+  await waitFor(stub, first.commandId, ['VERIFIED'])
+  const secondBinding = await caseProposal(stub, 'native-second', action)
+  const staleCompetitor = await caseProposal(stub, 'native-stale-competitor', action)
+  const second = await stub.confirmAction(secondBinding)
+  check(second.ok, 'native second admission')
+  const status = await waitFor(stub, second.commandId, ['OBSERVED'])
+  const beforeDigest = await stub.persistedDigest(second.commandId)
+  const grant = await operatorGrant(env, name)
+  const current = await stub.getCase('native-second')
+  check(current, 'observed case available')
+  const binding = { tenant: name, awb, commandId: second.commandId, fence: status.fence, version: current.version }
+  const reason = 'Reviewed the independent shipment state and command history.'
+  const ack = { ...binding, disposition: 'ACKNOWLEDGE_AND_RETAIN_LOCK' as const, evidenceRef: second.commandId, reason }
+  check(!(await stub.resolveObserved({ ...grant, signature: '0'.repeat(64) }, ack)).ok, 'unauthorized resolution blocked')
+  check(!(await other.resolveObserved(grant, ack)).ok, 'foreign grant blocked')
+  check(!(await stub.resolveObserved(await operatorGrant(env, otherName), ack)).ok, 'foreign tenant signature blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, awb: 'cmd-wrong' })).ok, 'wrong shipment blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, commandId: first.commandId })).ok, 'wrong state blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, fence: binding.fence + 1 })).ok, 'wrong command fence blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, reason: ' ' })).ok, 'missing reason blocked')
+  check(!(await stub.resolveObserved(grant, { ...ack, evidenceRef: 'forged' })).ok, 'untrusted acknowledgment reference blocked')
+  const attempts = await Promise.all([stub.resolveObserved(grant, ack), stub.resolveObserved(grant, ack)])
+  check(attempts.filter((result) => result.ok).length === 1, 'one concurrent acknowledgment wins')
+  check(!(await stub.resolveObserved(grant, ack)).ok, 'stale duplicate acknowledgment blocked')
+  await stub.createCase('native-blocked', awb)
+  await stub.updateWorkflow('native-blocked', 0, 'COLLECTING')
+  check(!(await stub.proposeAction('native-blocked', 1, action)).ok, 'acknowledgment retains shipment lock')
+  const afterAck = await stub.getCase('native-second')
+  check(afterAck, 'acknowledged case available')
+  const releaseBinding = { ...binding, version: afterAck.version }
+  const review = await stub.reviewObserved(grant, releaseBinding)
+  check(review.ok && review.releaseEligible, 'trusted fresh read-back for exact observed command')
+  const oldRelease = { ...releaseBinding, disposition: 'AUTHORIZE_LOCK_RELEASE' as const, reason, evidenceRef: review.evidenceId }
+  await stub.changeReviewEvidence(awb, true)
+  const contrary = await stub.reviewObserved(grant, releaseBinding)
+  check(contrary.ok && !contrary.releaseEligible, 'contradictory trusted review is insufficient for release')
+  check(!(await stub.resolveObserved(grant, oldRelease)).ok, 'new contradictory review invalidated prior positive evidence')
+  await stub.changeReviewEvidence(awb, false)
+  const rechecked = await stub.reviewObserved(grant, releaseBinding)
+  check(rechecked.ok && rechecked.releaseEligible, 'fresh positive review after conflict')
+  const release = { ...oldRelease, evidenceRef: rechecked.evidenceId }
+  check(!(await stub.resolveObserved(grant, { ...release, evidenceRef: second.commandId })).ok, 'historical record alone cannot release')
+  const released = await Promise.all([stub.resolveObserved(grant, release), stub.resolveObserved(grant, release)])
+  check(released.filter((result) => result.ok).length === 1, 'one concurrent lock release wins')
+  const audit = await stub.observedAudit(awb)
+  check(audit.command.status === 'OBSERVED' && audit.command.evidence === 'OBSERVED' && audit.command.lock_released === 1 &&
+    audit.resolutions.length === 2 && await stub.persistedDigest(second.commandId) === beforeDigest, 'durable evidence and audit preserved')
+  check((await stub.commandHistory(awb)).length === 2 && !(await stub.authorizeReplay(second.commandId)).ok, 'resolution cannot send or replay')
+  check((await stub.confirmAction(secondBinding)).ok && (await stub.commandHistory(awb)).length === 2, 'old confirmation only identifies original command')
+  check(!(await stub.confirmAction(staleCompetitor)).ok, 'release invalidated preexisting active proposal')
+  const fresh = await caseProposal(stub, 'native-fresh', action)
+  check((await stub.commandHistory(awb)).length === 2, 'fresh proposal has no automatic effect')
+  const later = await stub.confirmAction(fresh)
+  check(later.ok && later.commandId !== second.commandId, 'fresh confirmation required after release')
+  await waitFor(stub, later.commandId, ['OBSERVED'])
+  await stub.verifyV5Rollback()
+
+  await other.verifyExactCaseCutoff()
+  const expiredAwb = 'cmd-deadline'
+  const expiredAction: MutationInput = { kind: 'reattempt', awb: expiredAwb, body: { date: nextDate(), slot: 'morning', note: '' } }
+  const queued = await caseProposal(other, 'deadline', expiredAction)
+  await other.delayOutbound(300)
+  const admitted = await other.confirmAction(queued)
+  check(admitted.ok, 'command queued before cutoff')
+  await other.setRecoveryDeadline(expiredAwb, Date.now())
+  await waitFor(other, admitted.commandId, ['CANCELLED_BEFORE_DISPATCH'])
+  check((await other.commandHistory(expiredAwb)).length === 0, 'queued expired command cannot dispatch')
+  const window = await other.recoveryWindow(expiredAwb)
+  await other.createCase('deadline-reopened', expiredAwb)
+  check((await other.recoveryWindow(expiredAwb)).deadline === window.deadline &&
+    !(await other.updateWorkflow('deadline-reopened', 0, 'COLLECTING')).applied, 'new conversation cannot reset expired admission')
+
+  await other.clearCooldown()
+  const duringAwb = 'cmd-during-native'
+  const during = await other.confirmAction(await caseProposal(other, 'native-during', {
+    kind: 'reattempt', awb: duringAwb, body: { date: nextDate(), slot: 'morning', note: '' },
+  }))
+  check(during.ok, 'before cutoff operation admitted')
+  await waitFor(other, during.commandId, ['DISPATCHING'])
+  await other.setRecoveryDeadline(duringAwb, Date.now())
+  const ended = await waitFor(other, during.commandId, ['VERIFIED'])
+  check(ended.evidence === 'ATTRIBUTED' && (await other.commandHistory(duringAwb)).length === 1, 'in-flight read-back continues after cutoff')
+  const rate = await rateTenant(env, rateClock)
+  await rate.stub.verifyReservationConsumption()
+  return { originalId: second.commandId, digest: beforeDigest, deadline: window.deadline }
+}
+
+async function verifyNativeRestart(env: TestEnv, id: string) {
+  const { stub } = await rateTenant(env, commandKey)
+  const { stub: other } = await rateTenant(env, policyKey)
+  const status = await stub.commandStatus(id)
+  check(status?.status === 'OBSERVED' && status.lockReleased, 'resolution persisted after restart')
+  const audit = await stub.observedAudit('cmd-observed-native', id)
+  check(audit.resolutions.length === 2 && audit.resolutions[0].disposition === 'ACKNOWLEDGE_AND_RETAIN_LOCK' &&
+    audit.resolutions[1].disposition === 'AUTHORIZE_LOCK_RELEASE', 'both audit dispositions persisted after restart')
+  const window = await other.recoveryWindow('cmd-deadline')
+  check(window.deadline <= Date.now(), 'expired admission persisted after restart')
+  return { digest: await stub.persistedDigest(id), deadline: window.deadline }
+}
+
 export default {
   async fetch(request: Request, env: TestEnv) {
     const url = new URL(request.url)
-    if (!url.pathname.startsWith('/__runtime/')) return healthApp.fetch(request)
+    if (!url.pathname.startsWith('/__runtime/')) return healthApp.fetch(request, env)
     if (url.hostname !== '127.0.0.1' || request.method !== 'POST' || env.RELAY_RUNTIME_TESTS !== '1' ||
         !env.RELAY_RUNTIME_TOKEN || request.headers.get('Authorization') !== `Bearer ${env.RELAY_RUNTIME_TOKEN}`) {
       return new Response('Not Found', { status: 404 })
     }
     try {
       switch (url.pathname) {
+        case '/__runtime/rejected-evaluator-credentials': {
+          check(env.EVAL_ENABLED === 'true' && env.RELAY_RUNTIME_NATIVE !== '1' && env.TMS_MUTATIONS_ENABLED !== 'true',
+            'isolated synthetic rejection observation')
+          const states = await Promise.all([450, 451, 452].map(async (suffix) => {
+            const identity = await tenantIdentity(env.TENANT_IDENTITY_KEY, `${conversationKey}-${suffix}`)
+            return env.TENANTS.getByName(identity).rejectedCredentialState()
+          }))
+          return Response.json({ tenantBindings: states.reduce((n, state) => n + state.bound, 0),
+            recoveryRows: states.reduce((n, state) => n + state.recoveries, 0) })
+        }
+        case '/__runtime/customer-bootstrap': {
+          const { awb, locale, tenant, expired } = await request.json<{ awb: string; locale: Locale; tenant: number; expired?: boolean }>()
+          check(env.CUSTOMER_ENABLED === 'true' && env.RELAY_RUNTIME_NATIVE !== '1' && env.TMS_MUTATIONS_ENABLED !== 'true' &&
+            /^[a-z0-9-]+$/u.test(awb) && locales.includes(locale) && Number.isInteger(tenant) && tenant >= 600 && tenant <= 699,
+          'isolated synthetic customer bootstrap')
+          const { stub } = await rateTenant(env, `${conversationKey}-${tenant}`)
+          const cookie = await stub.prepareCustomer(awb, locale, expired === true)
+          return new Response(null, { status: 204, headers: {
+            'Set-Cookie': `${cookieName}=${cookie}; Path=/; Secure; HttpOnly; SameSite=Strict`, 'Cache-Control': 'no-store',
+          } })
+        }
+        case '/__runtime/customer-state': {
+          const { action } = await request.json<{ action: string }>()
+          const value = request.headers.get('Cookie')?.startsWith(cookieName + '=') ? request.headers.get('Cookie')!.slice(cookieName.length + 1) : ''
+          const access = await openCustomerAuthorization(env.TENANT_ENCRYPTION_KEY, value)
+          check(access && env.CUSTOMER_ENABLED === 'true', 'synthetic customer control authorization')
+          return Response.json(await env.TENANTS.getByName(access.tenant).customerFixture(access.id, action))
+        }
+        case '/__runtime/evaluator': {
+          const { handle, operation } = await request.json<{handle: string; operation: string}>()
+          const route = await openEvaluatorHandle(env.TENANT_ENCRYPTION_KEY, handle)
+          check(route, 'test evaluator route')
+          return Response.json(await env.TENANTS.getByName(route.tenant).evaluatorFixture(route.id, operation))
+        }
         case '/__runtime/prepare': return Response.json(await prepare(env))
+        case '/__runtime/conversation': return Response.json(await verifyRecovery((secret) => rateTenant(env, secret).then(({ stub }) => stub)))
+        case '/__runtime/conversation-resume': return Response.json(await resumeRecovery(
+          (secret) => rateTenant(env, secret).then(({ stub }) => stub), url.searchParams,
+        ))
+        case '/__runtime/migration-observed': {
+          const { stub } = await rateTenant(env, fenceKey)
+          const audit = await stub.observedAudit('cmd-new-command')
+          check(audit.command.status === 'OBSERVED' && audit.command.lock_released === 0 && audit.command.evidence === 'OBSERVED' &&
+            audit.command.authorized_version > 0 && audit.command.workflow_version >= audit.command.authorized_version && audit.resolutions.length === 0,
+          'populated v4 observed command and versions preserved')
+          await stub.verifyV6Rollback()
+          await stub.verifyV5Rollback()
+          await stub.assertEncryptedJournal()
+          return Response.json({ ok: true })
+        }
+        case '/__runtime/native-readiness': return Response.json(await verifyNativeReadiness(env))
+        case '/__runtime/native-restart': return Response.json(await verifyNativeRestart(env, url.searchParams.get('id') ?? ''))
         case '/__runtime/commands-policy': return Response.json(await verifyAdditionalPolicy(env))
         case '/__runtime/commands': return Response.json(await verifyCommands(env))
         case '/__runtime/command-abrupt': {

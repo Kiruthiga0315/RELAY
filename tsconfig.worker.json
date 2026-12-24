@@ -4,5 +4,5 @@
     "lib": ["ES2022"],
     "types": ["@cloudflare/workers-types"]
   },
-  "include": ["worker", "tests/runtime/fixture.ts", "tests/runtime/sandbox-worker.ts"]
+  "include": ["worker", "verification/native-worker.ts", "tests/runtime/native-live-worker.ts", "tests/runtime/fixture.ts", "tests/runtime/sandbox-worker.ts", "tests/runtime/synthetic-write-worker.ts", "tests/unit/health.test.ts"]
 }

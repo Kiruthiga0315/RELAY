@@ -1,21 +1,35 @@
+import { ConversationOrchestrator } from '../conversation/orchestrator'
+import type { Locale, Turn } from '../conversation/contracts'
 import { CommandJournal, type SandboxMutationScope } from '../commands/journal.js'
 import { canTransition } from '../commands/policy.js'
 import type { MutationInput, ReadResponses } from '../tms/contracts'
 import { DurableObject } from 'cloudflare:workers'
 import { decryptCredential, isCredentialEnvelope, tenantIdentity, type CredentialEnvelope } from './credentials'
-import { initializeSchema, type Workflow } from './schema'
+import { initializeSchema, recoveryWindowMs, type Workflow } from './schema'
 import { createTmsClient } from '../tms/client'
 import { readRequest, scanQuery, type ReadRequest } from '../tms/contracts'
 import { failure, type ReadOperation } from '../tms/errors'
 import type { z } from 'zod'
 import { sqliteRateBudget, rateLimit } from '../tms/rate-limit'
+import { authorizedOperator, type OperatorGrant } from '../commands/operator'
+import { tmsOrigin } from '../tms/contracts'
 import { validTmsCredential } from '../tms/transport'
+import { EvaluatorSession } from '../evaluator/session'
+import { sealEvaluatorHandle } from '../evaluator/handle'
+import { CustomerChannel } from '../customer/channel'
+import type { CustomerAuthorization } from '../customer/authorization'
+import type { CustomerTurn } from '../customer/contract'
+import type { SyntheticWriteGuard } from '../commands/synthetic-write'
 
 interface TenantSettings {
+  CUSTOMER_ENABLED?: string
+  EVAL_ENABLED?: string
   TENANT_IDENTITY_KEY?: string
   TENANT_ENCRYPTION_KEY?: string
   TMS_BASE_URL?: string
   TMS_REQUESTS_PER_MINUTE?: string
+  TMS_MUTATIONS_ENABLED?: string
+  OPS_RESOLUTION_KEY?: string
 }
 
 type Case = {
@@ -43,38 +57,162 @@ const batchPauseMs = 50
 export class TenantCoordinator extends DurableObject<TenantSettings> {
   #sendTmsRequest: typeof fetch
   #journal: CommandJournal
+  #conversation: ConversationOrchestrator
+  #evaluator: EvaluatorSession
+  #customer: CustomerChannel
+  #workflowClock: () => number
   #syntheticMutation: boolean
+  #nativeMutation: boolean
   #sandbox?: SandboxMutationScope
+  #writeGuard?: SyntheticWriteGuard
 
   constructor(ctx: DurableObjectState, env: TenantSettings, sendTmsRequest: typeof fetch = fetch,
-    syntheticMutation?: typeof fetch, sandbox?: SandboxMutationScope) {
+    syntheticMutation?: typeof fetch, sandbox?: SandboxMutationScope, workflowClock = Date.now, writeGuard?: SyntheticWriteGuard) {
     super(ctx, env)
     if (syntheticMutation && sandbox) throw new Error('Conflicting command transport modes')
+    if (writeGuard && (syntheticMutation || sandbox)) throw new Error('Conflicting command transport modes')
     this.#sendTmsRequest = sendTmsRequest
+    this.#workflowClock = workflowClock
     initializeSchema(ctx.storage)
     this.#syntheticMutation = syntheticMutation !== undefined
     this.#sandbox = sandbox
+    this.#writeGuard = writeGuard
+    this.#nativeMutation = !writeGuard && !sandbox && !syntheticMutation && env.TMS_MUTATIONS_ENABLED === 'true' &&
+      (!env.TMS_BASE_URL || env.TMS_BASE_URL === tmsOrigin || env.TMS_BASE_URL === `${tmsOrigin}/`)
     this.#journal = new CommandJournal({
       storage: ctx.storage, tenant: () => ctx.id.name ??
         this.#sql.exec<{ identity: string }>('SELECT identity FROM tenant WHERE id=1').toArray()[0]?.identity,
-      secret: env.TENANT_ENCRYPTION_KEY, syntheticMutation, sandbox,
-      shipment: async (awb) => {
+      secret: env.TENANT_ENCRYPTION_KEY, syntheticMutation, sandbox, writeGuard,
+      nativeMutation: this.#nativeMutation ? sendTmsRequest : undefined,
+      shipment: async (awb, deadline, admit) => {
         const access = await this.#tenantTmsClient('shipment')
-        return access.ok ? access.client.getShipment(awb) : access
+        return access.ok ? access.client.getShipment(awb, { deadline, admit }) : access
       },
-      pincode: async (pin) => {
+      pincode: async (pin, deadline, admit) => {
         const access = await this.#tenantTmsClient('pincode')
-        return access.ok ? access.client.getPincodeServiceability(pin) : access
+        return access.ok ? access.client.getPincodeServiceability(pin, { deadline, admit }) : access
       },
       credential: () => this.#credential(),
       rate: () => sqliteRateBudget(ctx.storage, rateLimit(env.TMS_REQUESTS_PER_MINUTE)),
       schedule: (work) => ctx.blockConcurrencyWhile(async () => {
         const due = Date.now() + batchPauseMs
         const alarm = await ctx.storage.getAlarm()
-        if ((this.#syntheticMutation || this.#sandbox) && (alarm === null || alarm > due)) await ctx.storage.setAlarm(due)
+        if ((this.#syntheticMutation || this.#sandbox || this.#nativeMutation || this.#writeGuard) && (alarm === null || alarm > due)) await ctx.storage.setAlarm(due)
         return work()
       }),
     })
+    this.#conversation = new ConversationOrchestrator({
+      storage: ctx.storage,
+      tenant: () => ctx.id.name ?? this.#sql.exec<{ identity: string }>('SELECT identity FROM tenant WHERE id=1').toArray()[0]?.identity,
+      getCase: (id) => this.getCase(id),
+      createCase: (id, awb) => this.createCase(id, awb),
+      updateWorkflow: (id, version, workflow) => this.updateWorkflow(id, version, workflow),
+      journal: this.#journal,
+      admit: async (awb) => {
+        if (writeGuard) {
+          const credential = await this.#credential()
+          if (!credential) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+          const gate = { deadline: Date.now() + 6_000, current: () => !this.#sql.exec(`
+            SELECT 1 FROM shipments WHERE awb=? AND contact='SUPPRESSED'
+            UNION ALL SELECT 1 FROM conversations WHERE awb=? AND workflow='HUMAN_OWNED'`, awb, awb).toArray().length }
+          const shipment = await writeGuard.shipment('admission', awb, credential, gate)
+          const ndr = shipment && await writeGuard.ndr(awb, credential, gate)
+          if (!ndr || this.recordNdrIdentities([ndr]).length) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+          return { ok: true, reason: ndr.reason_code }
+        }
+        const access = await this.#tenantTmsClient('shipment')
+        if (!access.ok) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+        const shipment = await access.client.getShipment(awb)
+        if (!shipment.ok) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+        if (shipment.value.awb !== awb || shipment.value.status !== 'NDR' || shipment.value.opted_out !== false) {
+          return { ok: false, code: 'INELIGIBLE' }
+        }
+        const ndr = await this.scanTmsNdr({ status: 'open', awb, maxPages: 3 })
+        if (!ndr.complete) return { ok: false, code: 'PROVIDER_UNAVAILABLE' }
+        const matching = ndr.events.filter((event) => event.awb === awb)
+        if (matching.length !== 1 || ndr.conflicts?.includes(awb)) return { ok: false, code: 'INELIGIBLE' }
+        return { ok: true, reason: matching[0].reason_code }
+      },
+      wake: (at, commit) => ctx.blockConcurrencyWhile(async () => {
+        const existing = await ctx.storage.getAlarm()
+        if (existing === null || existing > at) await ctx.storage.setAlarm(Math.max(Date.now() + batchPauseMs, at))
+        return commit()
+      }),
+    })
+    this.#evaluator = new EvaluatorSession({
+      storage: ctx.storage,
+      start: (awb) => this.startRecovery(awb),
+      get: (id) => this.getRecovery(id),
+      turn: (turn) => this.processRecoveryTurn(turn),
+      mint: (id) => {
+        const tenant = ctx.id.name
+        if (!tenant) throw new Error('Tenant unavailable')
+        return sealEvaluatorHandle(env.TENANT_ENCRYPTION_KEY, { tenant, id })
+      },
+      now: Date.now,
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    })
+    this.#customer = new CustomerChannel({
+      storage: ctx.storage,
+      tenant: () => ctx.id.name,
+      scope: (id) => this.getCase(id) ?? undefined,
+      proposalMatches: (id, proposal) => this.#conversation.customerProposalMatches(id, proposal),
+      project: (id, locale, acknowledged) => this.#conversation.customerView(id, locale, acknowledged),
+      turn: (input) => writeGuard ? this.#conversation.turn(input) : this.processRecoveryTurn(input),
+      committed: (id, message) => this.#conversation.customerTurnCommitted(id, message),
+      identityKey: env.TENANT_IDENTITY_KEY,
+      encryptionKey: env.TENANT_ENCRYPTION_KEY,
+    })
+    // An interrupted alarm may leave a charged write with only its journal lease.
+    // Restore its wake-up from SQLite when the same isolated audience resumes.
+    if (writeGuard?.pair()) void ctx.blockConcurrencyWhile(() => this.armNext())
+  }
+
+  readCustomer(auth: CustomerAuthorization) {
+    return this.env.CUSTOMER_ENABLED === 'true' ? this.#customer.read(auth) : { ok: false as const, code: 'UNAUTHORIZED' }
+  }
+
+  turnCustomer(auth: CustomerAuthorization, scope: string | undefined, input: CustomerTurn) {
+    return this.env.CUSTOMER_ENABLED === 'true' ? this.#customer.submit(auth, scope, input) : { ok: false as const, code: 'UNAUTHORIZED' }
+  }
+
+  ackCustomer(auth: CustomerAuthorization, scope: string | undefined, ids: string[]) {
+    return this.env.CUSTOMER_ENABLED === 'true' ? this.#customer.accept(auth, scope, ids) : { ok: false as const, code: 'UNAUTHORIZED' }
+  }
+
+  localeCustomer(auth: CustomerAuthorization, scope: string | undefined, locale: Locale) {
+    return this.env.CUSTOMER_ENABLED === 'true' ? this.#customer.language(auth, scope, locale) : { ok: false as const, code: 'UNAUTHORIZED' }
+  }
+
+  startEvaluation(awb: string) {
+    if (this.env.EVAL_ENABLED !== 'true') return { ok: false as const, code: 'NOT_FOUND' as const }
+    return this.#evaluator.start(awb)
+  }
+
+  evaluateMessage(id: string, handle: string, text: string) {
+    if (this.env.EVAL_ENABLED !== 'true') return { ok: false as const, code: 'NOT_FOUND' as const }
+    return this.#evaluator.message(id, handle, text)
+  }
+
+  startRecovery(awb: string, locale?: Locale) {
+    this.requireTenant()
+    return this.#conversation.start(awb, locale)
+  }
+
+  processRecoveryTurn(turn: Turn) {
+    this.requireTenant()
+    if (this.#writeGuard) return Promise.resolve({ ok: false as const, code: 'INELIGIBLE' as const })
+    return this.#conversation.turn(turn)
+  }
+
+  getRecovery(id: string) {
+    this.requireTenant()
+    return this.#conversation.retrieve(id)
+  }
+
+  takeOverRecovery(id: string, workflowRevision: number) {
+    this.requireTenant()
+    return this.#conversation.takeOver(id, workflowRevision)
   }
 
   get #sql() {
@@ -118,6 +256,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   }
 
   async #tenantTmsClient(operation: ReadOperation) {
+    if (this.#writeGuard) return failure(operation, 'CONFIGURATION_ERROR')
     try {
       const credential = await this.#credential()
       if (!credential) return failure(operation, 'AUTHENTICATION_FAILED')
@@ -190,8 +329,10 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         return existing
       }
       this.#sql.exec('INSERT INTO shipments (awb, appointment) VALUES (?, ?) ON CONFLICT(awb) DO NOTHING', awb, appointment)
+      const now = Date.now()
+      this.#sql.exec('INSERT INTO recovery_windows VALUES (?,?,?) ON CONFLICT(awb) DO NOTHING', awb, now, now + recoveryWindowMs)
       this.#sql.exec('INSERT INTO conversations (id, awb) VALUES (?, ?)', id, awb)
-      this.#sql.exec("INSERT INTO events (kind, conversation_id, version, created_at) VALUES ('case_created', ?, 0, ?)", id, Date.now())
+      this.#sql.exec("INSERT INTO events (kind, conversation_id, version, created_at) VALUES ('case_created', ?, 0, ?)", id, now)
       return this.getCase(id)
     })
   }
@@ -201,6 +342,11 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
     return this.ctx.storage.transactionSync(() => {
       const current = this.getCase(id)
       if (!current || !canTransition(current.workflow, workflow)) return { applied: false as const }
+      const owned = this.#sql.exec("SELECT 1 FROM conversations WHERE awb=? AND workflow='HUMAN_OWNED' LIMIT 1", current.awb).toArray().length
+      const deadline = this.#sql.exec<{ deadline: number }>('SELECT deadline FROM recovery_windows WHERE awb=?', current.awb).toArray()[0]?.deadline ?? 0
+      if (owned || (['CONTACTED', 'COLLECTING'].includes(workflow) && (current.contact !== 'ALLOWED' || this.#workflowClock() >= deadline))) {
+        return { applied: false as const }
+      }
       const updated = this.#sql.exec<{ version: number }>(`
         UPDATE conversations SET workflow = ?, version = version + 1
         WHERE id = ? AND version = ? RETURNING version
@@ -214,10 +360,12 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   }
 
   proposeAction(id: string, version: number, action: MutationInput) {
+    if (this.#writeGuard) return { ok: false as const, code: 'CUSTOMER_FLOW_REQUIRED' }
     return this.#journal.propose(id, version, action)
   }
 
   confirmAction(binding: Parameters<CommandJournal['confirm']>[0]) {
+    if (this.#writeGuard) return { ok: false as const, code: 'CUSTOMER_FLOW_REQUIRED' }
     return this.#journal.confirm(binding)
   }
 
@@ -227,6 +375,23 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
   }
 
   takeOver(id: string, version: number) { return this.#journal.takeover(id, version) }
+  async reviewObserved(grant: OperatorGrant, binding: Parameters<CommandJournal['reviewObserved']>[1]) {
+    if (!await this.#authorizeOperator(grant)) return { ok: false as const, code: 'OPERATOR_UNAUTHORIZED' }
+    return this.#journal.reviewObserved(grant, binding)
+  }
+
+  async resolveObserved(grant: OperatorGrant, input: Parameters<CommandJournal['resolveObserved']>[1]) {
+    if (!await this.#authorizeOperator(grant)) return { ok: false as const, code: 'OPERATOR_UNAUTHORIZED' }
+    return this.#journal.resolveObserved(grant, input)
+  }
+
+  async #authorizeOperator(grant: OperatorGrant) {
+    const identity = this.#sql.exec<{ identity: string }>('SELECT identity FROM tenant WHERE id=1').toArray()[0]?.identity
+    const secret = this.env.OPS_RESOLUTION_KEY
+    if (!secret || [this.env.TENANT_IDENTITY_KEY, this.env.TENANT_ENCRYPTION_KEY].some((key) => key?.toLowerCase() === secret.toLowerCase())) return false
+    return authorizedOperator(secret, identity, grant)
+  }
+
   commandStatus(id: string) { return this.#journal.status(id) }
   authorizeReplay(id: string) { return this.#journal.replay(id) }
   replayApprovedSandboxCommand(id: string) { return this.#journal.sandboxReplay(id) }
@@ -276,14 +441,17 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
         UNION ALL SELECT MIN(lease_until) FROM jobs WHERE status = 'running'
       )
     `).one()
-    const command = this.#syntheticMutation || this.#sandbox ? this.#sql.exec<{ due: number | null }>(`
+    const commandId = this.#writeGuard?.pair()?.id ?? null
+    const command = this.#syntheticMutation || this.#sandbox || this.#nativeMutation || commandId ? this.#sql.exec<{ due: number | null }>(`
       SELECT MIN(due) AS due FROM (
         SELECT MIN(next_at) AS due FROM mutation_commands WHERE (? IS NULL OR (awb=? AND kind='reattempt'))
+          AND (? IS NULL OR id=?)
         UNION ALL SELECT MIN(next_at) FROM optout_intents WHERE ?
       )
-    `, this.#sandbox?.request.awb ?? null, this.#sandbox?.request.awb ?? null, Number(this.#syntheticMutation)).one().due : null
-    const next = wake_at === null ? command : command === null ? wake_at : Math.min(wake_at, command)
-    if (next === null) await this.ctx.storage.deleteAlarm()
+    `, this.#sandbox?.request.awb ?? null, this.#sandbox?.request.awb ?? null, commandId, commandId,
+      Number(this.#syntheticMutation || this.#nativeMutation)).one().due : null
+    const next = Math.min(wake_at ?? Infinity, command ?? Infinity, this.#conversation.nextWake() ?? Infinity)
+    if (!Number.isFinite(next)) await this.ctx.storage.deleteAlarm()
     else await this.ctx.storage.setAlarm(Math.max(next, Date.now() + batchPauseMs))
   }
 
@@ -318,6 +486,7 @@ export class TenantCoordinator extends DurableObject<TenantSettings> {
           this.#sql.exec("UPDATE jobs SET status = 'completed', lease_until = NULL, updated_at = ? WHERE id = ?", now, job.id)
         })
       }
+      this.#conversation.tick(now)
       await this.armNext()
     })
     try {

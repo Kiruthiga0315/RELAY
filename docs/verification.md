@@ -273,3 +273,21 @@ Manifest, lockfile and installed direct versions match. Offline npm audit report
 No application, test, dependency or authoritative specification changes occurred during Phase 01G. The final source and evidence bundle captures the actual working tree and excludes private runtime state, live markers and raw provider data. The final Day 01 documents are unstaged.
 
 The existing npm dependency inventory also lists three extraneous entries (the @emnapi runtime, Sharp WASM package and tslib). This is retained in the audit evidence. Clean installation was not repeated during the freeze.
+
+## Phase 02A verification
+
+The approved publication commit on main passed the baseline six checks (the initial local runtime command encountered loopback sandbox EPERM and passed on retry with permitted synthetic loopback). Original Vitest expanded inventory contains 84 cases. The final suite passes all 102 cases across six files (18 additional cases, none missing). Final strict typecheck, ESLint, tests, Vite build, local runtime and diff check each exited 0. Existing runtime scenarios and the synthetic private probe pass. The populated v3→v4→v5 chain preserves encrypted command data, original authorization and projection fields, history and OBSERVED lock; injected v5 migration collision rolls back. The gated native fetch selection was exercised with interception of synthetic HTTPS requests, including internal operator resolution, stale/duplicate cases, authorization revocation, deadline boundary, preserved post-cutoff reconciliation, stale rate reservation and restart. Actual native sandbox and deployed connectivity remain NOT EVALUATED. No live operation occurred. The independent adversarial corrections and acceptance mapping are in [Phase 02A review](phase-02a-review.md).
+
+## Phase 02B regression
+
+All six baseline and final checks exited zero. Expanded test comparison retained 102 baseline cases and added 188 for 290 passing tests. The 11 synthetic Wrangler sessions and synthetic private probe passed before and after. The independent reviewer reproduced and retested privacy and semantic defects using synthetic fixtures. No hosted inference, deployed/native connectivity, private pilot accuracy, branch coverage or fluent-speaker review was measured. See [Phase 02B verification and metrics](phase-02b-review.md).
+
+## Phase 02C verification
+
+The [Phase 02C review](phase-02c-review.md) records the regression commands, baseline and final inventories, synthetic workflow and migration evidence, and evidence limits. Provider behavior in the added Wrangler cases is intercepted. The cases record authorized request counts and independent read-back separately from customer or carrier outcomes.
+
+Phase 02C.1 preserves all 303 accepted tests and adds 33 consent tests. The 14-session Wrangler regression keeps the original 35 workflows and adds ten targeted consent cases and a durable restart check within the existing conversation sessions. Runtime assertions cover unrelated shipment confirmations, zero provider requests for consent, and committed consent evidence. The separate consent audit addendum preserves the original Phase 02C archive and records the final regression and independent review. No voice call, hosted inference, live TMS request or customer outreach was performed.
+
+## Phase 02D evaluator verification
+
+The [Phase 02D review](phase-02d-review.md) and separate audit archive record exact-JSON HTTP tests against synthetic provider fixtures, accepted baseline preservation, migration and restart evidence and independent adversarial retests. Captured response timings are localhost synthetic observations. Organizer compatibility, live provider behavior and production logging remain unevaluated.
