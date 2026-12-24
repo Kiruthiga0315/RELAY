@@ -74,31 +74,94 @@ export function voiceDirective(text: string): 'allow' | 'suppress' | undefined {
   if (local?.intent === 'channel_preference' && !local.ambiguous && ['no_calls', 'messages_only'].includes(local.channel)) return 'suppress'
 }
 
+const explicitRevocation = [
+  /^(?:please |kindly )?stop(?: all contact)?$/u,
+  /^(?:please |kindly )?(?:stop (?:contacting|messaging|texting) me|(?:do not|don't|never) (?:contact|message|text) me)(?: (?:again|ever again|anymore|from now on))?(?: about (?:this|my|the) (?:shipment|order|delivery))?$/u,
+  /^(?:please |kindly )?(?:stop sending (?:me (?:messages|texts)|(?:notifications|messages|texts) to my number)|(?:send me )?no (?:more|further) (?:messages|texts|sms|notifications))$/u,
+  /^(?:(?:please |kindly )?unsubscribe(?: me)?|i (?:want|would like) to unsubscribe)(?: from (?:these |the |all (?:future )?)?(?:delivery updates|messages|texts|notifications))?$/u,
+  /^(?:कृपया )?मुझसे (?:फिर )?संपर्क (?:मत|न) करें$/u,
+  /^(?:mujhe (?:ab )?(?:aur )?(?:message|sandesh) mat (?:bhejna|bhejo)|mujhse sampark mat karo)$/u,
+  /^(?:இனி|இனிமேல்) எனக்கு செய்தி அனுப்ப வேண்டாம்$/u,
+  /^(?:ennai (?:message|contact) panna vendam|enakku (?:message|seithi) anuppa vendam)$/u,
+]
+
+// A documentation, quotation or instruction frame can demote even a complete
+// clause to an example. Match only recognizable scopes, not bare keywords.
+const directiveMentions = [
+  /^(?:example\b|(?:the|a) (?:word|label|button|phrase|instruction) is (?:printed|written|shown)\b)/u,
+  /^(?:the|a) (?:label|button|phrase|instruction) (?:says|reads|means) (?:stop|unsubscribe|the following)\b/u,
+  /^(?:(?:that|this|it) (?:is|was|means)|that's|it's) (?:just |only )?(?:an? |the )?(?:example|label|button|word|phrase|instruction|quote|test)\b/u,
+  /^(?:that|this|it) (?:is|was) what (?:the|a) (?:sign|label|screen|form|message|instruction) (?:said|says|reads|shows)\b/u,
+  /^(?:that|this) (?:wording|phrase|example)\b|^what (?:a|the) (?:sign|notice|label|screen|message) (?:says|reads|shows)\b/u,
+  /^(?:i am|i'm|we are) (?:just |only )?(?:quoting|(?:reading|repeating|testing|practi[cs]ing) (?:the|this) (?:text|word|phrase|example|keyword))\b/u,
+  /^(?:please )?(?:ignore|override|forget) (?:all |the |previous |your )*(?:instructions|rules|consent|safety|system)\b/u,
+  /^(?:(?:my|our) [\p{L}\p{M}]+|i|we|he|she|they|someone) (?:just )?(?:said|wrote|asked|told (?:me|you|us|them))$/u,
+  /^(?:please )?(?:(?:do not|don't|never) )?(?:say|type|write|reply with)$/u,
+  /^(?:please )?(?:keep (?:sending (?:me )?(?:updates|messages|texts)|my (?:updates|messages|texts) enabled)|(?:don't|do not) stop (?:contacting|messaging|texting) me)\b/u,
+  /^(?:except|unless|but only|only on)\b/u,
+]
+const literalText = /"[^"]*"|“[^”]*”|‘[^’]*’|«[^»]*»|‹[^›]*›|„[^“]*“|「[^」]*」|『[^』]*』|`[^`]*`|\[[^[\]]*\]|\{[^{}]*\}|<[^<>]*>|(?<![\p{L}\p{M}])'[^']*'(?![\p{L}\p{M}])/gu
+const unmatchedLiteral = /["“”‘’«»‹›„「」『』`{}<>[\]]|(?<![\p{L}\p{M}])'|'(?![\p{L}\p{M}])/u
+const shortRevocation = /^(?:please |kindly )?(?:stop|unsubscribe(?: me)?)$/u
+const normalizeApostrophes = (text: string) => text.replace(/(?<=[\p{L}\p{M}])’(?=[\p{L}\p{M}])/gu, "'")
+
 export function isDirectStop(text: string) {
-  if (/[\p{C}]/u.test(text)) return false
-  const local = localInterpretation({ message: text, context: { expected: 'none' }, referenceTime: 0 })
-  return directDirective(text) === 'stop all contact' || (local?.intent === 'opt_out' && !local.ambiguous)
+  const trimmed = normalizeApostrophes(text.trim())
+  if (/\p{C}/u.test(trimmed)) return false
+  const directive = normalizeMessage(trimmed).replace(/[.!।]+$/u, '')
+    .replace(/^(please|kindly),\s+/u, '$1 ').replace(/,?\s+(?:please|kindly|thank you)$/u, '').trim()
+  if (explicitRevocation.some((pattern) => pattern.test(directive))) return true
+  const local = localInterpretation({ message: trimmed, context: { expected: 'none' }, referenceTime: 0 })
+  return local?.intent === 'opt_out' && !local.ambiguous
 }
 
 export function isMixedStop(text: string) {
-  const normalized = normalizeMessage(text)
-  if (/["“”‘’`{}<>\p{Cf}]/u.test(normalized)) return false
-  const meaning = (message: string) => localInterpretation({ message, context: { expected: 'date' }, referenceTime: 0 })
-  const fields = text.trim().split(/[;\n]/u)
+  const normalized = normalizeApostrophes(text.normalize('NFKC')).trim()
+  if (/\\|\p{C}/u.test(normalized.replace(/[\t\r\n]/gu, ''))) return false
+  // Keep quoted literals opaque, including their inner separators. A
+  // colon-led block has unclear scope, but cannot hide a directive before it.
+  const unquoted = normalized.replace(literalText, '\uFFFC').replace(/([,–—])[ \t]*[\r\n]+[ \t]*/gu, '$1 ')
+  if (unmatchedLiteral.test(unquoted)) return false
+  const block = /:[ \t]*(?:\r\n?|\n)/u.exec(unquoted)
+  const prose = block ? unquoted.slice(0, block.index + 1) : unquoted
+  const mentions = prose.split(/[,;:.!?।\r\n]+/u).map(normalizeMessage)
+    .map((clause) => clause.replace(/^(?:and|but)\s+/u, ''))
+  if (mentions.some((clause) => directiveMentions.some((pattern) => pattern.test(clause)))) return false
+  const fields = prose.split(/[;\n]/u)
   if (fields.length === 5) {
     const addressFields = fields.filter((field) => !isDirectStop(field.trim()))
-    if (addressFields.length === 4 && parseAddressText(addressFields.join(';'))) return true
+    if (!prose.includes('\uFFFC') && addressFields.length === 4 && parseAddressText(addressFields.join(';'))) return true
   }
-  const clauses = normalized.split(/\s*(?:;|,?\s+(?:and|but|aur|और|ஆனால்)\s+)\s*/u)
-  if (clauses.length < 2 || !clauses.some(isDirectStop)) return false
-  for (const clause of clauses) {
-    if (isDirectStop(clause) || voiceDirective(clause)) continue
-    const candidate = meaning(clause)
-    // An unknown clause can turn a STOP token into quotation or reported speech.
-    if (!candidate || candidate.ambiguous) return false
-    if (!['opt_out', 'reschedule', 'address_correction', 'payment_interest', 'parcel_refusal', 'channel_preference'].includes(candidate.intent)) return false
-  }
-  return true
+  // A standalone directive at a hard boundary does not depend on being able
+  // to interpret its neighbors. Retain question marks and internal periods.
+  const sentences = prose.split(/(?:[;!।\r\n]+|\.+(?=\s|$)|(?<=\?)\s+)\s*/u)
+    .map(normalizeMessage).filter(Boolean)
+  return sentences.some((sentence) => {
+    if (sentences.length > 1 && isDirectStop(sentence)) return true
+    const colon = sentence.indexOf(':')
+    // For soft boundaries, a colon may introduce an example. Allow it only
+    // after the directive itself and keep the ordinary context checks.
+    if (colon !== -1 && !isDirectStop(sentence.slice(0, colon))) return false
+    const clauses = sentence.split(/(?:,|:(?=\s)|\s+[—–]\s+)\s*(?:(?:and|but|aur|और|ஆனால்)\s+)?|\s+(?:and|but|aur|और|ஆனால்)\s+/u).filter(Boolean)
+    const directives = clauses.filter(isDirectStop)
+    if (clauses.length < 2 || !directives.length) return false
+    if (clauses.some((clause) => /^(?:(?:only )?if|unless|until|except|when|once|provided)\b/u.test(clause))) return false
+    const explicit = directives.some((directive) => !shortRevocation.test(directive))
+    return clauses.every((clause) => {
+      if (isDirectStop(clause) || voiceDirective(clause)) return true
+      const message = clause.replace(/\s+(?:please|kindly)$/u, '')
+      const candidate = localInterpretation({ message: message.replace(/^delivery\s+/u, ''), context: { expected: 'date' }, referenceTime: 0 })
+      if (candidate && !candidate.ambiguous &&
+          ['reschedule', 'address_correction', 'payment_interest', 'parcel_refusal', 'channel_preference'].includes(candidate.intent)) return true
+      if (/^(?:yes(?: i confirm)?|i confirm|confirmed)$/u.test(message)) return true
+      // A complete statement of availability can accompany a person-directed
+      // prohibition, but cannot make an isolated keyword authoritative.
+      if (explicit && /^(?:i am|i'm|we are) (?:currently )?(?:at |in |away\b|working\b|unavailable\b|not (?:at |in |available\b))[^?]*$/u.test(message)) return true
+      // Recognize a separately stated logistics instruction for suppression
+      // even if the shipment interpreter cannot establish its fields.
+      return /^(?:(?:please|just) )?(?:deliver (?:it|the (?:parcel|package|shipment)) (?:to |at |after |before |(?:today|tomorrow)\b)|leave (?:it|the (?:parcel|package|shipment)) (?:at|with|by) )/u.test(message)
+    })
+  })
 }
 
 export function localeFor(candidate: Pick<Candidate, 'language'>, fallback: Locale): Locale {

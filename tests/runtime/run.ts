@@ -11,6 +11,7 @@ import { evaluatorDisabled, resumeEvaluator, verifyEvaluator } from './evaluator
 import { customerHttp, resumeCustomer, setupCustomer, verifyCustomer } from './customer.ts'
 import { openCustomerBrowser, verifyCustomerBrowser } from './customer-browser.ts'
 import { verifySharedRecovery } from './integration.ts'
+import { resumeContactSuppression, verifyContactSuppression } from './contact-suppression.ts'
 import { verifyNativeRunner } from './native-verification.ts'
 import { verifySyntheticWrite } from './synthetic-write.ts'
 import { verifyNativeActivation } from './native-activation.ts'
@@ -182,6 +183,7 @@ async function runCustomer(directory: string, fixture: unknown, demo = false) {
   const worker = await start(directory, fixture, true)
   let result: Awaited<ReturnType<typeof verifyCustomer>> | undefined
   let shared: Awaited<ReturnType<typeof verifySharedRecovery>> | undefined
+  let contactSafety: Awaited<ReturnType<typeof verifyContactSuppression>> | undefined
   try {
     if (demo) {
       const name = process.argv[3] ?? 'schedule'
@@ -202,6 +204,7 @@ async function runCustomer(directory: string, fixture: unknown, demo = false) {
       shared = await verifySharedRecovery(worker.url, token)
       console.log('SHARED_RECOVERY ' + JSON.stringify({ scenarios: shared.evidence, timing: shared.timing }))
       if (!process.argv.includes('--shared-only')) {
+        contactSafety = await verifyContactSuppression(worker.url, token)
         result = await verifyCustomer(worker.url, token)
         console.log('CUSTOMER_HTTP ' + JSON.stringify(result.evidence))
       }
@@ -224,6 +227,9 @@ async function runCustomer(directory: string, fixture: unknown, demo = false) {
   const restarted = await start(directory, fixture, true)
   try {
     console.log('CUSTOMER_RESTART ' + JSON.stringify(await resumeCustomer(restarted.url, token, result.restart)))
+    if (contactSafety) {
+      console.log('CONTACT_SUPPRESSION_RESTART ' + JSON.stringify(await resumeContactSuppression(restarted.url, token, contactSafety.retained)))
+    }
     if (process.env.RELAY_BROWSER_EVIDENCE) {
       const browser = await verifyCustomerBrowser(restarted.url, token, root, process.env.RELAY_BROWSER_EVIDENCE)
       console.log('CUSTOMER_BROWSER ' + JSON.stringify(browser))
@@ -231,10 +237,14 @@ async function runCustomer(directory: string, fixture: unknown, demo = false) {
   } finally {
     await restarted.stop()
   }
-  for (const cookie of result.cookies) {
+  for (const cookie of [...result.cookies, ...(contactSafety?.cookies ?? [])]) {
     const capability = cookie.slice(cookie.indexOf('=') + 1)
     assert.ok(logs.every((output) => !output.includes(capability)), 'Wrangler stdout includes a customer cookie')
     assert.ok(!(await readFile(join(directory, 'wrangler.log'), 'utf8')).includes(capability), 'Wrangler log includes a customer cookie')
+  }
+  for (const handle of contactSafety?.handles ?? []) {
+    assert.ok(logs.every((output) => !output.includes(handle)), 'Wrangler stdout includes an evaluator handle')
+    assert.ok(!(await readFile(join(directory, 'wrangler.log'), 'utf8')).includes(handle), 'Wrangler log includes an evaluator handle')
   }
   await scanDirectory(directory)
 }
